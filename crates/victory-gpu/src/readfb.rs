@@ -1,0 +1,74 @@
+//! Round 5 (2026-11-27; `VICTORY_READ_FEEDBACK=1`, off by default): the
+//! card notes which view-heap slots texture reads use
+//! (`victory_shader::emit::SLOT_READS`). One buffer in the host's own
+//! memory (`Host::shared_buffer`), so the processor reads it with no copy:
+//! dword 0 is the frame number, written here at each present; dword
+//! `1 + slot` the frame in which a shader last read a texture through that
+//! slot. Diagnostics only: nothing acts on it yet.
+
+use std::sync::OnceLock;
+
+use victory_shader::emit::{READ_SLOTS, read_feedback};
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+struct Buffer {
+    _buffer: ID3D12Resource,
+    data: *mut u32,
+    gpu: u64,
+}
+
+// SAFETY: the mapping lives as long as the process; the dwords are read and
+// written as plain words (the card writes them too: torn reads of a word do
+// not happen, stale ones do and are fine here).
+unsafe impl Send for Buffer {}
+unsafe impl Sync for Buffer {}
+
+static BUFFER: OnceLock<Option<Buffer>> = OnceLock::new();
+
+fn buffer() -> Option<&'static Buffer> {
+    if !read_feedback() {
+        return None;
+    }
+    BUFFER
+        .get_or_init(|| {
+            let host = crate::host::host()?;
+            let bytes = u64::from(READ_SLOTS) * 4;
+            let (buffer, data) = host.shared_buffer(bytes)?;
+            crate::host::name(&buffer, || "texture read notes (VICTORY_READ_FEEDBACK)".to_owned());
+            // SAFETY: a fresh mapping of that many bytes.
+            unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            tracing::info!(mb = bytes >> 20, "texture read notes: the card notes the view slots texture reads use");
+            Some(Buffer { _buffer: buffer, data: data.cast(), gpu })
+        })
+        .as_ref()
+}
+
+/// The GPU address to bind at `u<SLOT_READS>`.
+pub(crate) fn gpu_address() -> Option<u64> {
+    buffer().map(|b| b.gpu)
+}
+
+/// A frame was presented: draws from now on note `frame`.
+pub(crate) fn presented(frame: u64) {
+    if let Some(b) = buffer() {
+        // SAFETY: dword 0 of the mapping.
+        unsafe { b.data.write_volatile(frame as u32) };
+    }
+}
+
+/// The frame shaders note now, and the frame each slot was last read in
+/// (0: never) for slots `0..count`.
+pub(crate) fn stamps(count: u32) -> Option<(u32, Vec<u32>)> {
+    let b = buffer()?;
+    let n = count.min(READ_SLOTS - 2) as usize;
+    // SAFETY: inside the mapping.
+    let now = unsafe { b.data.read_volatile() };
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        // SAFETY: inside the mapping (dword 1 + i).
+        out.push(unsafe { b.data.add(1 + i).read_volatile() });
+    }
+    Some((now, out))
+}

@@ -358,6 +358,10 @@ struct Lower<'a> {
     lds_last: Option<bool>,
     lane_scalars: HashSet<Value>,
     abort: Option<usize>,
+    /// Texture reads whose slot is to be noted ([`Lower::read_feedback`]),
+    /// emitted once the instruction is lowered ([`Lower::flush_feedback`]):
+    /// a guard in the middle of an access would leave its caller's block.
+    feedback: Vec<V>,
 }
 
 #[derive(Default)]
@@ -1479,6 +1483,7 @@ impl<'a> Lower<'a> {
                 m
             },
             handles: HashMap::new(),
+            feedback: Vec::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -2251,6 +2256,7 @@ impl<'a> Lower<'a> {
                 }
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     if self.twin.is_some() && self.replay_paired_fp32(b, i, end)? {
+                        self.flush_feedback();
                         i = end;
                         continue;
                     }
@@ -2261,11 +2267,14 @@ impl<'a> Lower<'a> {
                             self.section_inst(b, j, i);
                         }
                     }
+                    self.flush_feedback();
                     i = end;
                     continue;
                 }
+                self.flush_feedback();
                 i += 1;
             }
+            self.flush_feedback();
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
@@ -6801,6 +6810,9 @@ impl<'a> Lower<'a> {
                     .s
                     .heap_handle(self.cur, index, sampler, per_lane, props);
                 self.handles.insert(key, h);
+                if !sampler {
+                    self.read_feedback(index, props);
+                }
                 Ok(h)
             }
             Source::Constant(words) if sampler => {
@@ -6860,7 +6872,11 @@ impl<'a> Lower<'a> {
             Source::Phi { block, args } => {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
-                Ok(self.s.heap_handle(self.cur, phi, sampler, false, props))
+                let h = self.s.heap_handle(self.cur, phi, sampler, false, props);
+                if !sampler {
+                    self.read_feedback(phi, props);
+                }
+                Ok(h)
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -6878,15 +6894,84 @@ impl<'a> Lower<'a> {
                 let set = self.heap_index(a, fa, sampler)?;
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
-                Ok(self.s.heap_handle(self.cur, index, sampler, false, props))
+                let h = self.s.heap_handle(self.cur, index, sampler, false, props);
+                if !sampler {
+                    self.read_feedback(index, props);
+                }
+                Ok(h)
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
-                Ok(self.s.heap_handle(self.cur, index, sampler, true, props))
+                let h = self.s.heap_handle(self.cur, index, sampler, true, props);
+                if !sampler {
+                    self.read_feedback(index, props);
+                }
+                Ok(h)
             }
+        }
+    }
+
+    /// `VICTORY_READ_FEEDBACK=1` (round 5): a texture read through view-heap
+    /// slot `index` notes the frame in the slot's entry of the read-note
+    /// buffer ([`super::shader::SLOT_READS`]): the lead lane of each run of
+    /// lanes with the same slot as the wave's first, and every lane whose
+    /// slot differs from it, and only where the entry holds another frame.
+    /// Writes and buffer views are not noted.
+    fn read_feedback(&mut self, index: V, props: (u32, u32)) {
+        use super::shader::read_feedback;
+        let kind = props.0 & 0xff;
+        if !read_feedback() || !(1..=9).contains(&kind) || props.0 & 0x1000 != 0 {
+            return;
+        }
+        if !self.feedback.contains(&index) {
+            self.feedback.push(index);
+        }
+    }
+
+    /// Emits the slot notes [`Lower::read_feedback`] queued.
+    fn flush_feedback(&mut self) {
+        use super::shader::{READ_SLOTS, SLOT_READS};
+        if !self.feedback.is_empty() && !self.s.pixel && (self.s.threads.is_none() || self.s.mesh.is_some()) {
+            // A UAV outside pixel and compute shaders (vertex, mesh):
+            // `UAVsAtEveryStage` (feature bit 16), which the validator asks for.
+            self.s.flags |= flags::UAVS_EVERY_STAGE;
+        }
+        for index in std::mem::take(&mut self.feedback) {
+            let c = self.cur;
+            let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+            let reads = self.s.root_uav_handle(SLOT_READS);
+            let iu = self.s.m.undef(i32t);
+            let (one, align, zero) = (self.s.m.i8(1), self.s.m.i32(4), self.s.m.i32(0));
+            let frame = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[reads, zero, iu, one, align]);
+            let frame = self.s.m.extract(c, frame, 0);
+            let frame = self.as_int(frame);
+            let last = self.s.m.i32(READ_SLOTS - 2);
+            let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+            self.s.m.tag(slot, Tag::Clamp);
+            let (k1, k2) = (self.s.m.i32(1), self.s.m.i32(2));
+            let entry = self.s.m.bin(c, Bin::Add, slot, k1);
+            let at = self.s.m.bin(c, Bin::Shl, entry, k2);
+            let old = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[reads, at, iu, one, align]);
+            let old = self.s.m.extract(c, old, 0);
+            let old = self.as_int(old);
+            let stale = self.s.m.cmp(c, pred::NE, old, frame);
+            let first = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[slot]);
+            let b1 = self.s.m.int(1);
+            let lead = self.s.op(c, "waveIsFirstLane", Attr::NoUnwind, b1, 110, &[]);
+            self.s.flags |= flags::WAVE_OPS;
+            let same = self.s.m.cmp(c, pred::EQ, slot, first);
+            let yes = self.s.m.bool(true);
+            let not_lead = self.s.m.bin(c, Bin::Xor, lead, yes);
+            let repeat = self.s.m.bin(c, Bin::And, same, not_lead);
+            let new = self.s.m.bin(c, Bin::Xor, repeat, yes);
+            let write = self.s.m.bin(c, Bin::And, stale, new);
+            let at_guard = self.begin_guarded(Some(write));
+            let void = self.s.t.void;
+            self.s.op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[reads, at, iu, frame, iu, iu, iu, one, align]);
+            self.end_guarded(at_guard, &[]);
         }
     }
 

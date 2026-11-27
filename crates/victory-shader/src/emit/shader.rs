@@ -78,6 +78,23 @@ pub const MEMORY_FAULTS: u32 = 4096;
 /// Dwords of the [`SLOT_FAULTS`] buffer in all: the fault notes, then one
 /// written flag per directory page (dword [`MEMORY_FAULTS`] + page).
 pub const MEMORY_NOTES: u32 = MEMORY_FAULTS + MEMORY_PAGES;
+/// Round 5 (2026-11-27; `VICTORY_READ_FEEDBACK=1`, off by default): the
+/// root UAV `u<SLOT_READS>` in [`ROOT_CBV_SPACE`] notes which view-heap
+/// slots texture reads use. Dword 0 is the frame number the host writes
+/// each frame; dword `1 + slot` takes that number when a texture read
+/// through view-heap slot `slot` runs (one lane per wave per slot, and only
+/// while it holds another number). The host reads the buffer, which lies in
+/// its own memory, a few frames later. [`READ_SLOTS`] dwords in all.
+pub const SLOT_READS: u8 = 252;
+/// Dwords of the [`SLOT_READS`] buffer: slots past `READ_SLOTS - 2` share
+/// the last entry.
+pub const READ_SLOTS: u32 = 1 << 21;
+
+/// Whether texture reads note their slots ([`SLOT_READS`]).
+pub fn read_feedback() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READ_FEEDBACK").is_some_and(|v| v == "1"))
+}
 /// `RootType::Other` code of a user-data dword the host computes: the view
 /// heap slot of the memory copies' views ([`SLOT_MEMORY`]).
 pub const USER_MEMORY_BASE: u32 = 0x100;
@@ -129,6 +146,8 @@ pub(crate) mod flags {
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
+    /// UAVs outside pixel and compute shaders (round 5's read notes).
+    pub const UAVS_EVERY_STAGE: u64 = 1 << 16;
 }
 
 pub(crate) struct Types {
@@ -863,6 +882,9 @@ impl Shader {
         }
         if self.flags & flags::ATOMIC_HEAP64 != 0 {
             features |= 0x1000_0000;
+        }
+        if self.flags & flags::UAVS_EVERY_STAGE != 0 {
+            features |= 0x4;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);
