@@ -2594,14 +2594,18 @@ impl HostHeap {
             }
         }
         let making = std::time::Instant::now();
-        for &(index, handle) in &due {
-            #[cfg(feature = "diagnostics")]
-            MIRROR_HOW.with(|how| how.set(MIRROR_UNSET));
-            #[cfg(feature = "diagnostics")]
-            let one = std::time::Instant::now();
-            self.mirror(index, handle, false);
-            #[cfg(feature = "diagnostics")]
-            mirror_counted(one.elapsed().as_micros() as u64);
+        if mirror_batch_on() {
+            self.mirror_batch(&due);
+        } else {
+            for &(index, handle) in &due {
+                #[cfg(feature = "diagnostics")]
+                MIRROR_HOW.with(|how| how.set(MIRROR_UNSET));
+                #[cfg(feature = "diagnostics")]
+                let one = std::time::Instant::now();
+                self.mirror(index, handle, false);
+                #[cfg(feature = "diagnostics")]
+                mirror_counted(one.elapsed().as_micros() as u64);
+            }
         }
         super::SYNC_PARTS[2].fetch_add((making - walking).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         super::SYNC_PARTS[3].fetch_add(making.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -2670,6 +2674,50 @@ impl HostHeap {
             return Some(view);
         }
         let mut made = locked(&self.made, 4);
+        self.mirror_in(&mut made, index, handle, for_draw, [tag, i, generation])
+    }
+
+    /// [`HostHeap::mirror`] of slots whose records the heap pass found
+    /// changed, under one taking of the slots' lock for all of them
+    /// (`VICTORY_MIRROR_BATCH`, on by default; `0`: one taking a slot).
+    /// The recording threads take the same lock for every draw that reads
+    /// a slot through a table: taken 15,000 to 30,000 times a frame by the
+    /// pass, the hand-offs between the threads were about 22 ms of its
+    /// time in the world profile here (RX 6700 XT, prison cell), and the
+    /// submitting thread waited for the pass (`super::sync_end`).
+    pub(crate) fn mirror_batch(&self, due: &[(u32, u64)]) {
+        let mut made = locked(&self.made, 4);
+        for &(index, handle) in due {
+            if index >= self.count {
+                continue;
+            }
+            #[cfg(feature = "diagnostics")]
+            MIRROR_HOW.with(|how| how.set(MIRROR_UNSET));
+            #[cfg(feature = "diagnostics")]
+            let one = std::time::Instant::now();
+            // SAFETY: the handle is a descriptor slot in title memory.
+            let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            let key = u64::from(generation) << 32 | u64::from(i);
+            let now = self.made_now[index as usize].load(std::sync::atomic::Ordering::Acquire);
+            if heap_locks() && tag != VIEW_TAG && now == 0 {
+                #[cfg(feature = "diagnostics")]
+                mirror_how(MIRROR_NOT_VIEW);
+            } else if heap_locks() && tag == VIEW_TAG && now == key && view_at(i, generation).is_some() {
+                #[cfg(feature = "diagnostics")]
+                mirror_how(MIRROR_FAST);
+            } else {
+                let _ = self.mirror_in(&mut made, index, handle, false, [tag, i, generation]);
+            }
+            #[cfg(feature = "diagnostics")]
+            mirror_counted(one.elapsed().as_micros() as u64);
+        }
+    }
+
+    /// [`HostHeap::mirror`] with the slots' lock held by the caller; `record`
+    /// is the first three words of the title's record.
+    fn mirror_in(&self, made: &mut Vec<u64>, index: u32, handle: u64, for_draw: bool, record: [u32; 3]) -> Option<View> {
+        let [tag, i, generation] = record;
+        let key = u64::from(generation) << 32 | u64::from(i);
         #[cfg(feature = "diagnostics")]
         let held = Held::start(for_draw);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
@@ -2704,7 +2752,7 @@ impl HostHeap {
             let noting = std::time::Instant::now();
             for stale in self.note_buffer(index, Some(&view), for_draw) {
                 if stale != index {
-                    self.unmake(&mut made, stale);
+                    self.unmake(made, stale);
                 }
             }
             #[cfg(feature = "diagnostics")]
@@ -5431,4 +5479,12 @@ mod own_copy_tests {
         assert_eq!(own_bytes_if(true, 8, base, 2, 4, 0, 0, false), None);
         assert_eq!(own_bytes_if(false, 8, base, 2, 4, 32, 32, true), None);
     }
+}
+
+/// Whether the heap pass makes a page's changed slots under one taking of
+/// the slots' lock (`HostHeap::mirror_batch`; `VICTORY_MIRROR_BATCH=0`: one
+/// taking a slot, as before).
+fn mirror_batch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MIRROR_BATCH").is_none_or(|v| v != "0"))
 }
