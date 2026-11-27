@@ -50,8 +50,16 @@ pub(crate) fn gpu_address() -> Option<u64> {
     buffer().map(|b| b.gpu)
 }
 
+/// The frame draws note now (mode 2 takes it from the user data).
+static FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn frame() -> u32 {
+    FRAME.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A frame was presented: draws from now on note `frame`.
 pub(crate) fn presented(frame: u64) {
+    FRAME.store(frame as u32, std::sync::atomic::Ordering::Relaxed);
     if let Some(b) = buffer() {
         // SAFETY: dword 0 of the mapping.
         unsafe { b.data.write_volatile(frame as u32) };

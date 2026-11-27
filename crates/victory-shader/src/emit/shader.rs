@@ -92,8 +92,21 @@ pub const READ_SLOTS: u32 = 1 << 21;
 
 /// Whether texture reads note their slots ([`SLOT_READS`]).
 pub fn read_feedback() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_READ_FEEDBACK").is_some_and(|v| v == "1"))
+    read_feedback_mode() != 0
+}
+
+/// `VICTORY_READ_FEEDBACK`: 0 (unset) off; 1 a read notes its slot only
+/// where the entry holds another frame (a load of the entry first); 2
+/// (round 6) no load: the first lane of each run of lanes with the same
+/// slot stores the frame whatever the entry holds (the load from the
+/// host's memory was the likely cost of 1: +14-17 ms of card time a frame).
+pub fn read_feedback_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_READ_FEEDBACK").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
 }
 /// `RootType::Other` code of a user-data dword the host computes: the view
 /// heap slot of the memory copies' views ([`SLOT_MEMORY`]).
@@ -132,6 +145,9 @@ pub const USER_DISPATCH_SPREAD: u32 = 0x104;
 /// 0x104; that is [`USER_DISPATCH_SPREAD`] here, and 0x105 is fork #994's
 /// `USER_THREAD_LIMIT`.)
 pub const USER_DISPATCH_THREADS: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword the host computes: the frame
+/// number the list is recorded in (round 6's read notes, mode 2).
+pub const USER_FRAME: u32 = 0x107;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

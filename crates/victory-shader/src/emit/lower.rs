@@ -6945,19 +6945,28 @@ impl<'a> Lower<'a> {
             let reads = self.s.root_uav_handle(SLOT_READS);
             let iu = self.s.m.undef(i32t);
             let (one, align, zero) = (self.s.m.i8(1), self.s.m.i32(4), self.s.m.i32(0));
-            let frame = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[reads, zero, iu, one, align]);
-            let frame = self.s.m.extract(c, frame, 0);
-            let frame = self.as_int(frame);
+            let frame = if super::shader::read_feedback_mode() == 2 {
+                // From the host's user data: no load from its memory.
+                self.host_word(RootType::Other(super::shader::USER_FRAME), 0, 0)
+            } else {
+                let frame = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[reads, zero, iu, one, align]);
+                let frame = self.s.m.extract(c, frame, 0);
+                self.as_int(frame)
+            };
             let last = self.s.m.i32(READ_SLOTS - 2);
             let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
             self.s.m.tag(slot, Tag::Clamp);
             let (k1, k2) = (self.s.m.i32(1), self.s.m.i32(2));
             let entry = self.s.m.bin(c, Bin::Add, slot, k1);
             let at = self.s.m.bin(c, Bin::Shl, entry, k2);
-            let old = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[reads, at, iu, one, align]);
-            let old = self.s.m.extract(c, old, 0);
-            let old = self.as_int(old);
-            let stale = self.s.m.cmp(c, pred::NE, old, frame);
+            let stale = if super::shader::read_feedback_mode() == 2 {
+                self.s.m.bool(true)
+            } else {
+                let old = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[reads, at, iu, one, align]);
+                let old = self.s.m.extract(c, old, 0);
+                let old = self.as_int(old);
+                self.s.m.cmp(c, pred::NE, old, frame)
+            };
             let first = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[slot]);
             let b1 = self.s.m.int(1);
             let lead = self.s.op(c, "waveIsFirstLane", Attr::NoUnwind, b1, 110, &[]);

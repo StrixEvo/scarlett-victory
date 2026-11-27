@@ -2928,7 +2928,7 @@ impl HostHeap {
     /// Step B would have let go (unused by the "last use" stamp for 1,000
     /// frames or more) that the card read in the last 3 frames. Counts, MB.
     #[cfg(feature = "diagnostics")]
-    pub(crate) fn read_feedback_census(&self) {
+    pub(crate) fn read_feedback_census(&self, title_start: u64) {
 
         use windows::core::Interface;
         // Per heap (one timer for all let a small heap's census stand for
@@ -2955,6 +2955,7 @@ impl HostHeap {
         let held_read = held.iter().filter(|&&i| stamps.get(i as usize).is_some_and(|&s| recent(s))).count();
         // Per slot read lately: what it shows (null or a resource).
         let (mut read, mut ever, mut null_read) = (0u64, 0u64, 0u64);
+        let mut null_slots: Vec<u32> = Vec::new();
         // Host resource (address) -> the newest frame a slot of it was read.
         let mut newest: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
         for piece in 0..KEPT_PIECES {
@@ -2971,6 +2972,7 @@ impl HostHeap {
                     read += 1;
                     if shown.is_none() {
                         null_read += 1;
+                        null_slots.push(index);
                     }
                 }
                 if let Some(r) = shown {
@@ -3007,6 +3009,45 @@ impl HostHeap {
                     b_read.1 += bytes;
                 }
             }
+        }
+        // Round 6: what the title's slot holds where the card read a null
+        // host slot: kinds, and a few described.
+        let held_set: std::collections::HashSet<u32> = held.iter().copied().collect();
+        let mut kinds: std::collections::BTreeMap<&'static str, u64> = std::collections::BTreeMap::new();
+        let mut samples: Vec<String> = Vec::new();
+        null_slots.sort_unstable();
+        for &index in &null_slots {
+            let view = crate::descriptor::view(title_start + u64::from(index) * 32);
+            let kind = match &view {
+                None => "no view in the title slot",
+                Some(crate::descriptor::View::Placed(false, ..)) if held_set.contains(&index) => "placed texture, held for room",
+                Some(crate::descriptor::View::Placed(false, ..)) => "placed texture, not held",
+                Some(crate::descriptor::View::Placed(true, ..)) => "placed unordered",
+                Some(crate::descriptor::View::Shader(r, _)) => {
+                    if crate::resource::buffer_bytes(*r as crate::object::This).is_some() {
+                        "buffer view of a resource"
+                    } else if crate::resource::host_made(*r as crate::object::This).is_some() {
+                        "texture object with a host copy"
+                    } else {
+                        "texture object without a host copy"
+                    }
+                }
+                Some(crate::descriptor::View::Constant(..)) => "constant buffer",
+                Some(crate::descriptor::View::Unordered(..)) => "unordered view",
+                Some(_) => "sampler",
+            };
+            *kinds.entry(kind).or_insert(0) += 1;
+            if samples.len() < 6 && kind != "placed texture, held for room" {
+                let text: String = format!("{view:?}").chars().take(110).collect();
+                samples.push(format!("[{index} {kind}: {text}; {}]", self.texture_slot_state(index, u64::from(frame))));
+            }
+        }
+        if !null_slots.is_empty() {
+            tracing::info!(
+                "READ FEEDBACK null slots read, by what the title slot holds: {:?}; e.g. {}",
+                kinds,
+                samples.join(" ")
+            );
         }
         let mb = |b: u64| b >> 20;
         tracing::info!(

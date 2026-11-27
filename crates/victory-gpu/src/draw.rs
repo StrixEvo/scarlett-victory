@@ -1527,6 +1527,9 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
+        if kind == victory_shader::emit::USER_FRAME {
+            return crate::readfb::frame();
+        }
         if kind == USER_VIEW_BIAS {
             // The view begins on 16 bytes of the copy the address finds
             // (`root_uav`, `root_srv_table`).
@@ -2949,7 +2952,7 @@ impl State {
                 host.placed_slot_census();
                 // Round 5: what the card read, every five seconds.
                 #[cfg(feature = "diagnostics")]
-                host.read_feedback_census();
+                host.read_feedback_census(heap.start);
                 HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
                 for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
                     count.store(now, Ordering::Relaxed);
