@@ -2030,6 +2030,58 @@ impl HostHeap {
         }
     }
 
+    /// Step B (`VICTORY_EVICT_STALE=1`, `crate::resource::evict_stale`):
+    /// once a frame, when the texture queue finds the card without room,
+    /// lets go of stale host copies until the card is under 90 % of its
+    /// budget, at most 256 MB a pass; their slots here are made null first.
+    /// Returns the textures let go and their bytes. Each pass that lets
+    /// something go is logged.
+    pub(crate) fn evict_stale(&self, frame: u64) -> (u64, u64) {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+        if LAST.swap(frame, Relaxed) == frame {
+            return (0, 0);
+        }
+        let Some([budget, used, ..]) = crate::host::host().and_then(|h| h.video_memory()) else {
+            return (0, 0);
+        };
+        let target = budget / 100 * 90;
+        if used <= target {
+            return (0, 0);
+        }
+        let need = (used - target).min(256 << 20);
+        let (went, bytes) = crate::resource::evict_stale(need, |start, end| {
+            let slots = self.placed.lock().unwrap_or_else(|e| e.into_inner()).slots_in(start, end);
+            for slot in slots {
+                self.texture_slot_gone(slot);
+            }
+        });
+        // Every pass that let something go, and one a second that did not.
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let tenths = crate::host::moment() & 0xffff_ffff;
+        if went > 0 || tenths.saturating_sub(SAID.load(Relaxed)) >= 10 {
+            SAID.store(tenths, Relaxed);
+            let after = crate::host::host().and_then(|h| h.video_memory()).map_or(0, |m| m[1]);
+            let st = crate::resource::EVICT_STATS.each_ref().map(|a| a.load(Relaxed));
+            tracing::info!(
+                "stale textures let go (VICTORY_EVICT_STALE): frame {frame}, {} candidates, {went} textures {} MB this pass (asked {} MB, to get under 90 % of the budget of {} MB; unused {}+ frames); card in use {} MB before, {} MB after (released once the card is done with them); since the start: {} passes, {} textures {} MB let go, {} left because a list held them, {} came back within 300 frames",
+                crate::resource::EVICT_CANDIDATES.load(Relaxed),
+                bytes >> 20,
+                need >> 20,
+                budget >> 20,
+                crate::resource::evict_stale_frames(),
+                used >> 20,
+                after >> 20,
+                st[0],
+                st[1],
+                st[2] >> 20,
+                st[3],
+                st[4]
+            );
+        }
+        (went, bytes)
+    }
+
     /// The memory of the texture title slot `index` views is not mapped
     /// (any more): a host slot made from it becomes null again, so that
     /// the host copy can be let go (`crate::resource::let_go_idle`; a slot
@@ -2868,6 +2920,107 @@ impl HostHeap {
     /// the last, those whose memory's first page is mapped now (every 16th
     /// asked, times 16). The black of a surface is one of the null or zero
     /// classes; which one is what this line tells, for the heap as a whole.
+    /// Round 5 (`VICTORY_READ_FEEDBACK=1`; diagnostics builds): every five
+    /// seconds, what the card's read notes say of this heap
+    /// (`crate::readfb`): slots read in the last 3 frames; of them, held
+    /// for room, and null (no resource shown); live host textures by the
+    /// frames since the card last read one of their slots, and the ones
+    /// Step B would have let go (unused by the "last use" stamp for 1,000
+    /// frames or more) that the card read in the last 3 frames. Counts, MB.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn read_feedback_census(&self) {
+
+        use windows::core::Interface;
+        // Per heap (one timer for all let a small heap's census stand for
+        // the title's big view heap: run fbon2).
+        static LAST: std::sync::Mutex<Option<std::collections::HashMap<u64, u64>>> = std::sync::Mutex::new(None);
+        if self.sampler || !victory_shader::emit::read_feedback() {
+            return;
+        }
+        let now_ms = crate::host::now_ms();
+        {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let last = last.get_or_insert_with(Default::default).entry(self.id).or_insert(0);
+            if now_ms.saturating_sub(*last) < 5_000 {
+                return;
+            }
+            *last = now_ms;
+        }
+        let began = std::time::Instant::now();
+        let Some((frame, stamps)) = crate::readfb::stamps(self.count) else {
+            return;
+        };
+        let recent = |s: u32| s != 0 && frame.saturating_sub(s) < 3;
+        let held: Vec<u32> = self.textures.lock().unwrap_or_else(|e| e.into_inner()).held.keys().copied().collect();
+        let held_read = held.iter().filter(|&&i| stamps.get(i as usize).is_some_and(|&s| recent(s))).count();
+        // Per slot read lately: what it shows (null or a resource).
+        let (mut read, mut ever, mut null_read) = (0u64, 0u64, 0u64);
+        // Host resource (address) -> the newest frame a slot of it was read.
+        let mut newest: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+        for piece in 0..KEPT_PIECES {
+            let kept = self.kept[piece as usize].lock().unwrap_or_else(|e| e.into_inner());
+            for (at, shown) in kept.iter().enumerate() {
+                let index = at as u32 * KEPT_PIECES + piece;
+                let Some(&s) = stamps.get(index as usize) else {
+                    continue;
+                };
+                if s != 0 {
+                    ever += 1;
+                }
+                if recent(s) {
+                    read += 1;
+                    if shown.is_none() {
+                        null_read += 1;
+                    }
+                }
+                if let Some(r) = shown {
+                    let e = newest.entry(r.as_raw() as usize).or_insert(0);
+                    *e = (*e).max(s);
+                }
+            }
+        }
+        // [read in 3 frames, 3-299, 300-999, 1000+, never (or no slot)] (count, bytes)
+        let mut by = [(0u64, 0u64); 5];
+        let (mut b_cands, mut b_read) = ((0u64, 0u64), (0u64, 0u64));
+        let list = crate::resource::host_texture_list();
+        for &(texture, bytes, age, step_b) in &list {
+            let s = newest.get(&texture).copied().unwrap_or(0);
+            let since = frame.saturating_sub(s);
+            let k = if s == 0 {
+                4
+            } else if since < 3 {
+                0
+            } else if since < 300 {
+                1
+            } else if since < 1000 {
+                2
+            } else {
+                3
+            };
+            by[k].0 += 1;
+            by[k].1 += bytes;
+            if step_b && age >= 1000 {
+                b_cands.0 += 1;
+                b_cands.1 += bytes;
+                if k == 0 {
+                    b_read.0 += 1;
+                    b_read.1 += bytes;
+                }
+            }
+        }
+        let mb = |b: u64| b >> 20;
+        tracing::info!(
+            "READ FEEDBACK heap {} of {} slots, frame {frame}: view slots read on the card in the last 3 frames {read} (ever {ever}); of them null {null_read};              held for room {} of which read lately {held_read}; live host textures {}: card-read <3 frames {}/{}MB, 3-299 {}/{}MB,              300-999 {}/{}MB, 1000+ {}/{}MB, never or no slot here {}/{}MB; Step B candidates (stamp 1000+) {}/{}MB, of them card-read              <3 frames {}/{}MB; {} ms",
+            self.id,
+            self.count,
+            held.len(),
+            list.len(),
+            by[0].0, mb(by[0].1), by[1].0, mb(by[1].1), by[2].0, mb(by[2].1), by[3].0, mb(by[3].1), by[4].0, mb(by[4].1),
+            b_cands.0, mb(b_cands.1), b_read.0, mb(b_read.1),
+            began.elapsed().as_millis()
+        );
+    }
+
     #[cfg(feature = "diagnostics")]
     pub(crate) fn placed_slot_census(&self) {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};

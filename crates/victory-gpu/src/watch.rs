@@ -1996,6 +1996,9 @@ pub fn title_memory_committed(at: usize, len: usize) {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
+    // Round 4 census (temporary, `VICTORY_IDLE_CENSUS=2`).
+    #[cfg(windows)]
+    crate::resource::census_remapped(at, len);
     // Stored pages followed there end (`VICTORY_BACK_READS`): counted only.
     #[cfg(feature = "diagnostics")]
     crate::backreads::remapped(at, len);

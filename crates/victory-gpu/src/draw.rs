@@ -1893,6 +1893,21 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_READS {
+                    // Ours: where texture reads note their slots (round 5).
+                    if let Some(gpu) = crate::readfb::gpu_address() {
+                        // SAFETY: an open list; the buffer lives as long as
+                        // the process.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
@@ -2880,6 +2895,16 @@ impl State {
         // as if the card had room, within its own bytes.
         let forced = only && bake_sources_mode().0 == BakeMode::Full;
         let mut room = forced || crate::resource::room();
+        // Step B (`VICTORY_EVICT_STALE=1`): stale host copies make room
+        // before anything is refused, and the slots held back for room
+        // get their chance at once.
+        if !room && !only && crate::resource::evict_stale_on() {
+            let (went, _) = host.evict_stale(frame);
+            if went > 0 && crate::resource::room() {
+                room = true;
+                host.texture_slots_room(frame);
+            }
+        }
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -2922,6 +2947,9 @@ impl State {
                 // What the slots shaders pick by index show, every five seconds.
                 #[cfg(feature = "diagnostics")]
                 host.placed_slot_census();
+                // Round 5: what the card read, every five seconds.
+                #[cfg(feature = "diagnostics")]
+                host.read_feedback_census();
                 HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
                 for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
                     count.store(now, Ordering::Relaxed);

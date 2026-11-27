@@ -1428,6 +1428,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 return None;
             }
         };
+        // Step B's "came back soon" counter (`VICTORY_EVICT_STALE`).
+        evicted_made_again(this as usize);
+        // Round 4 census (temporary): when the copy was made.
+        census_made(this as usize);
         if r.host.no_room.swap(0, Relaxed) != 0 {
             MADE_AFTER_NO_ROOM.fetch_add(1, Relaxed);
         }
@@ -1844,6 +1848,7 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
+    idle_census();
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -2445,7 +2450,15 @@ fn hand_out_resource(
                 );
             }
         }
-        if !lazy() {
+        // A depth texture with unordered access gets its host copy now: the
+        // characters' depth textures the skin shaders read are written once,
+        // through unordered access views picked by index, which is no use of
+        // the texture (`crate::descriptor` `View::waiting_texture`). Made
+        // later, the copy missed those writes and the skin read black in
+        // some runs (mbatch1) and not in others (mbatch1b). About 35 such
+        // textures in the world. `VICTORY_EAGER_DEPTH_UAV=0`: on first use.
+        let eager = desc.flags & 6 == 6 && eager_depth_uav();
+        if !lazy() || eager {
             let _ = hosted(at as This, true);
         }
     }
@@ -4383,4 +4396,436 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 1);
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
     }
+}
+
+/// Whether a depth texture with unordered access gets its host copy when the
+/// title creates it (`VICTORY_EAGER_DEPTH_UAV`; on by default, `0` off).
+#[cfg(windows)]
+fn eager_depth_uav() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EAGER_DEPTH_UAV").is_none_or(|v| v != "0"))
+}
+
+/// TEMPORARY diagnostic (2026-11-27; `VICTORY_IDLE_CENSUS=1`, off by
+/// default): every 5 s, the live host copies of textures by frames since
+/// their last use (under 30, 30-299, 300-999, 1,000 and more), split by
+/// whether only their title resource holds them (what the idle sweep may let
+/// go, `let_go_idle`) or a list or a descriptor slot holds them too, and by
+/// whether the title fills them. Counts and MB. To be taken out again.
+#[cfg(windows)]
+pub(crate) fn idle_census() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_IDLE_CENSUS").is_some_and(|v| v == "1")) {
+        census_pages();
+        return;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now_ms = crate::host::moment() & 0xffff_ffff;
+    let last = LAST.load(Relaxed);
+    if last != 0 && now_ms.saturating_sub(last) < 50 {
+        return;
+    }
+    LAST.store(now_ms.max(1), Relaxed);
+    let now = crate::host::moment() >> 32;
+    // [fills][held][age bucket] = (count, bytes)
+    let mut table = [[[(0u64, 0u64); 4]; 2]; 2];
+    let all = textures();
+    for &at in all.iter() {
+        // SAFETY: as in `let_go_idle`: under the textures' lock.
+        let r = unsafe { &*(at as *const Resource) };
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, _)) = made.as_ref() else {
+            continue;
+        };
+        let frames = now.saturating_sub(r.host.used.load(Relaxed) >> 32);
+        let bucket = match frames {
+            0..30 => 0,
+            30..300 => 1,
+            300..1000 => 2,
+            _ => 3,
+        };
+        let held = std::sync::Arc::strong_count(host) > 1 || crate::host::references(&host.texture) > 1;
+        let cell = &mut table[usize::from(fills(&r.desc))][usize::from(held)][bucket];
+        cell.0 += 1;
+        cell.1 += host.bytes;
+    }
+    let text = |f: usize, h: usize| {
+        table[f][h]
+            .iter()
+            .map(|(n, b)| format!("{n}/{}MB", b >> 20))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    tracing::info!(
+        "IDLE CENSUS (temporary) frame {now}, live host copies by frames since last use [<30 30-299 300-999 1000+] count/MB: \
+         title-filled, held only by their resource (sweep may free): {}; title-filled, also held by a list or slot: {}; \
+         host-written, only resource: {}; host-written, held: {}",
+        text(1, 0),
+        text(1, 1),
+        text(0, 0),
+        text(0, 1)
+    );
+}
+
+/// Step B, round 3 (2026-11-27): when the texture queue finds the card
+/// without room, host copies of title textures nothing has used for a long
+/// while are let go first (`VICTORY_EVICT_STALE=1`; off by default). The
+/// idle sweep (`let_go_idle`) frees only copies no descriptor slot shows,
+/// and the title's view heap keeps a slot for every texture it streamed in:
+/// in run faces2 2 to 4.5 GB of such copies had not been used for 300 to
+/// 1,000+ frames while character textures were held for room for 18 s and
+/// more. `VICTORY_EVICT_STALE_FRAMES`: the age in frames (1,000).
+#[cfg(windows)]
+pub(crate) fn evict_stale_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EVICT_STALE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
+pub(crate) fn evict_stale_frames() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_EVICT_STALE_FRAMES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1000)
+    })
+}
+
+/// Textures let go by [`evict_stale`], by title resource: the frame.
+#[cfg(windows)]
+static EVICTED: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> = std::sync::Mutex::new(None);
+
+/// Since the start: passes, textures let go, their bytes, textures whose
+/// slots were nulled but whose copy a list still held, and textures made
+/// again within 300 frames of being let go ("came back soon").
+#[cfg(windows)]
+/// Candidates the last pass of [`evict_stale`] found.
+#[cfg(windows)]
+pub(crate) static EVICT_CANDIDATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+pub(crate) static EVICT_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// A host copy of `at` was made: if [`evict_stale`] let it go lately, counted.
+#[cfg(windows)]
+fn evicted_made_again(at: usize) {
+    if !evict_stale_on() {
+        return;
+    }
+    let mut map = EVICTED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(when) = map.as_mut().and_then(|m| m.remove(&at))
+        && crate::frame::current().saturating_sub(when) < 300
+    {
+        EVICT_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// [`evict_stale_on`]: lets go of the host copies of placed title textures
+/// the title fills, not written by the host, not depth textures with
+/// unordered access, unused for [`evict_stale_frames`] frames or more, the
+/// oldest first, until `need` bytes went. `null_slots(start, end)` makes
+/// the descriptor slots that show memory `[start, end)` null first (a slot
+/// keeps what it shows). A copy a list still holds is left (its slots stay
+/// null; the idle sweep takes it once the list is done). Returns the
+/// textures let go and their bytes.
+#[cfg(windows)]
+pub(crate) fn evict_stale(need: u64, null_slots: impl Fn(u64, u64)) -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = crate::host::moment() >> 32;
+    let least = evict_stale_frames();
+    let all = textures();
+    let mut candidates: Vec<(u64, usize)> = Vec::new();
+    for &at in all.iter() {
+        // SAFETY: as in `let_go_idle`: under the textures' lock.
+        let r = unsafe { &*(at as *const Resource) };
+        if !fills(&r.desc) || r.desc.flags & 6 == 6 || crate::texture::host_wrote(at) {
+            continue;
+        }
+        // Placed in a heap, or (most of them: the title's streamed
+        // textures, `PLACED_TEXTURES`) at an address the title mapped itself;
+        // the first version took only the former and found no candidates
+        // (stepB1r: 1,468 passes, 0 candidates).
+        if !matches!(r.backing, Backing::Placed { .. } | Backing::Address(_)) {
+            continue;
+        }
+        let used = r.host.used.load(Relaxed) >> 32;
+        let age = now.saturating_sub(used);
+        if age < least {
+            continue;
+        }
+        if r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            continue;
+        }
+        candidates.push((used, at));
+    }
+    candidates.sort_unstable();
+    EVICT_CANDIDATES.store(candidates.len() as u64, Relaxed);
+    // The victims, each held alive, picked under the textures' lock; their
+    // slots are made null after it is let go: `null_slots` takes the heap's
+    // slots' lock, and a recording thread that holds that lock may ask for
+    // this one (the first version did both under it and the run hung after
+    // its first passes: stepB1x and stepB2mx ended on the title's 30 s
+    // watchdog with the process idle).
+    let mut picked: Vec<Held> = Vec::new();
+    let mut planned = 0u64;
+    for (_, at) in candidates {
+        if planned >= need {
+            break;
+        }
+        // SAFETY: as above.
+        let r = unsafe { &*(at as *const Resource) };
+        let bytes = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |(host, _)| host.bytes);
+        if crate::object::add_ref_alive(at as This) {
+            picked.push(Held(at as This));
+            planned += bytes;
+        }
+    }
+    drop(all);
+    let (mut went, mut bytes) = (0u64, 0u64);
+    for held in &picked {
+        let at = held.0 as usize;
+        // SAFETY: held alive by `held`.
+        let r = unsafe { &*(at as *const Resource) };
+        let start = r.data() as u64;
+        let size = footprint(&r.desc).map_or(0, |info| info.size);
+        null_slots(start, start + size);
+        let gone = {
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            // No list holds the copy (a list holds it until it is reset). Its
+            // slots were made null just above; what they held goes when the
+            // card is done with it (`HostHeap::keep`), so the host texture's
+            // own reference count is not looked at here: it is above 1 until
+            // then, and the first version of this pass let nothing go (run
+            // stepB1: 3,356 refusals, 0 textures let go).
+            let free = made.as_ref().is_some_and(|(host, _)| std::sync::Arc::strong_count(host) == 1);
+            if free {
+                crate::texture::unstage(at as This);
+                made.take()
+            } else {
+                None
+            }
+        };
+        match gone {
+            Some((host, _)) => {
+                r.host.gone.store(true, Relaxed);
+                KINDS[2].fetch_add(1, Relaxed);
+                KINDS[3].fetch_add(host.bytes, Relaxed);
+                went += 1;
+                bytes += host.bytes;
+                EVICTED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert_with(Default::default)
+                    .insert(at, crate::frame::current());
+                crate::host::retire(host);
+            }
+            None => {
+                EVICT_STATS[3].fetch_add(1, Relaxed);
+            }
+        }
+    }
+    drop(picked);
+    EVICT_STATS[0].fetch_add(1, Relaxed);
+    EVICT_STATS[1].fetch_add(went, Relaxed);
+    EVICT_STATS[2].fetch_add(bytes, Relaxed);
+    (went, bytes)
+}
+
+/// TEMPORARY diagnostic, round 4 (2026-11-27; `VICTORY_IDLE_CENSUS=2`, off
+/// by default; to be taken out again).
+#[cfg(windows)]
+fn census_pages_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_IDLE_CENSUS").is_some_and(|v| v == "2"))
+}
+
+/// Round 4 census: by 64 KiB page, the frame of the last map or unmap the
+/// runtime told of (`title_memory_remapped`).
+#[cfg(windows)]
+static CENSUS_REMAPS: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> = std::sync::Mutex::new(None);
+
+/// Round 4 census: by title resource, the frame its host copy was made.
+#[cfg(windows)]
+static CENSUS_MADE: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> = std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+pub(crate) fn census_remapped(at: usize, len: usize) {
+    if !census_pages_on() || len == 0 {
+        return;
+    }
+    let frame = crate::frame::current();
+    let mut map = CENSUS_REMAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(Default::default);
+    for page in at >> 16..=(at + len - 1) >> 16 {
+        map.insert(page, frame);
+    }
+}
+
+#[cfg(windows)]
+fn census_made(at: usize) {
+    if !census_pages_on() {
+        return;
+    }
+    let frame = crate::frame::current();
+    CENSUS_MADE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(at, frame);
+}
+
+/// Round 4 census (`VICTORY_IDLE_CENSUS=2`): every 10 s, every live host
+/// copy of a title-filled texture by the state of the title pages under it
+/// (all mapped and not remapped since the copy was made; all mapped, some
+/// remapped since; partly mapped; none mapped), whether another live copy
+/// starts at the same address, and whether it was used in the last 2
+/// frames (the "last use" stamp: it misses textures shaders pick by index,
+/// so "used" is a lower bound). Also the title's mapped pages under all of
+/// its filled textures, with or without a copy, counted once. The list is
+/// taken under the textures' lock; the pages are asked about on a thread of
+/// its own, after the lock is let go.
+#[cfg(windows)]
+fn census_pages() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !census_pages_on() {
+        return;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let now_ms = crate::host::moment() & 0xffff_ffff;
+    let last = LAST.load(Relaxed);
+    if last != 0 && now_ms.saturating_sub(last) < 100 {
+        return;
+    }
+    if BUSY.swap(true, Relaxed) {
+        return;
+    }
+    LAST.store(now_ms.max(1), Relaxed);
+    let now = crate::host::moment() >> 32;
+    // (resource, start, size, Some((copy bytes, last use frame)))
+    let mut list: Vec<(usize, usize, usize, Option<(u64, u64)>)> = Vec::new();
+    {
+        let all = textures();
+        for &at in all.iter() {
+            // SAFETY: as in `let_go_idle`: under the textures' lock.
+            let r = unsafe { &*(at as *const Resource) };
+            if !fills(&r.desc) {
+                continue;
+            }
+            let size = footprint(&r.desc).map_or(0, |info| info.size) as usize;
+            if size == 0 {
+                continue;
+            }
+            let copy = r
+                .host
+                .made
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|(host, _)| (host.bytes, r.host.used.load(Relaxed) >> 32));
+            list.push((at, r.data() as usize, size, copy));
+        }
+    }
+    let made = CENSUS_MADE.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+    let remaps = CENSUS_REMAPS.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+    std::thread::spawn(move || {
+        let began = std::time::Instant::now();
+        // [state: unchanged, remapped, partly, none][used in 2 frames] = (count, bytes)
+        let mut table = [[(0u64, 0u64); 2]; 4];
+        let mut starts: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+        for &(_, start, _, copy) in &list {
+            if copy.is_some() {
+                *starts.entry(start).or_default() += 1;
+            }
+        }
+        let (mut twins, mut twin_bytes) = (0u64, 0u64);
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let (mut copies, mut copy_bytes) = (0u64, 0u64);
+        for &(at, start, size, copy) in &list {
+            let Some((bytes, used)) = copy else {
+                continue;
+            };
+            copies += 1;
+            copy_bytes += bytes;
+            if starts.get(&start).copied().unwrap_or(0) > 1 && !seen.insert(start) {
+                twins += 1;
+                twin_bytes += bytes;
+            }
+            let (there, of) = crate::texture::readable(start, size, false);
+            let state = if there == of {
+                let since = made.get(&at).copied().unwrap_or(0);
+                let changed = (start >> 16..=(start + size - 1) >> 16)
+                    .any(|page| remaps.get(&page).is_some_and(|&frame| frame > since));
+                usize::from(changed)
+            } else if there > 0 {
+                2
+            } else {
+                3
+            };
+            let cell = &mut table[state][usize::from(now.saturating_sub(used) < 2)];
+            cell.0 += 1;
+            cell.1 += bytes;
+        }
+        // The title's own pages under its filled textures, once each.
+        let mut spans: Vec<(usize, usize)> = list.iter().map(|&(_, start, size, _)| (start, start + size)).collect();
+        spans.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (a, b) in spans {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        let (mut mapped, mut spanned) = (0u64, 0u64);
+        for (a, b) in merged {
+            let (there, of) = crate::texture::readable(a, b - a, false);
+            mapped += there as u64 * 4096;
+            spanned += of as u64 * 4096;
+        }
+        let cell = |s: usize| {
+            let (u, n) = (table[s][1], table[s][0]);
+            format!("{}/{}MB (used {}/{}MB, not {}/{}MB)", u.0 + n.0, (u.1 + n.1) >> 20, u.0, u.1 >> 20, n.0, n.1 >> 20)
+        };
+        tracing::info!(
+            "PAGE CENSUS (temporary) frame {now}, {} title-filled textures, {copies} live host copies {}MB: \
+             pages all mapped, unchanged since the copy: {}; all mapped, remapped since: {}; partly unmapped: {}; \
+             all unmapped: {}; second or later copy of one address: {twins}/{}MB; \
+             title pages under all filled textures: {}MB mapped of {}MB; asked in {} ms",
+            list.len(),
+            copy_bytes >> 20,
+            cell(0),
+            cell(1),
+            cell(2),
+            cell(3),
+            twin_bytes >> 20,
+            mapped >> 20,
+            spanned >> 20,
+            began.elapsed().as_millis()
+        );
+        BUSY.store(false, Relaxed);
+    });
+}
+
+/// Round 5 diagnostics (`VICTORY_READ_FEEDBACK=1`): every live host copy of
+/// a texture, by its host texture's address: its bytes, the frames since
+/// its "last use" stamp, and whether Step B (`evict_stale`) could pick it
+/// (placed or at a title address, title-filled, not depth with unordered
+/// access, not written by the host).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn host_texture_list() -> Vec<(usize, u64, u64, bool)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::core::Interface;
+    let now = crate::host::moment() >> 32;
+    let all = textures();
+    let mut out = Vec::new();
+    for &at in all.iter() {
+        // SAFETY: as in `let_go_idle`: under the textures' lock.
+        let r = unsafe { &*(at as *const Resource) };
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, _)) = made.as_ref() else {
+            continue;
+        };
+        let age = now.saturating_sub(r.host.used.load(Relaxed) >> 32);
+        let step_b = fills(&r.desc)
+            && r.desc.flags & 6 != 6
+            && matches!(r.backing, Backing::Placed { .. } | Backing::Address(_))
+            && !crate::texture::host_wrote(at);
+        out.push((host.texture.as_raw() as usize, host.bytes, age, step_b));
+    }
+    out
 }
