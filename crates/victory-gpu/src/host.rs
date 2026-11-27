@@ -5336,6 +5336,13 @@ fn late_line(frames: f64) {
             parts[4],
             parts[5]
         );
+        let asked = SPLIT_ASK_US.swap(0, Ordering::Relaxed);
+        if asked > 0 {
+            tracing::info!(
+                "the refreshes split (VICTORY_SPLIT_REFRESH), ms per frame: the asking on the submitting thread {:.1}; the rest of the flush is the copying on the helper threads",
+                asked as f64 / 1e3 / frames
+            );
+        }
         let card = [0, 1, 2, 3, 4, 5, 6].map(|i| CARD_BEFORE_PARTS[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
         tracing::info!(
             "card_before by part, ms per frame: the ranges given to shaders gathered {:.1}; the changed ranges and masked patches \
@@ -10038,26 +10045,64 @@ impl HostList {
 /// copies 52 -> 68 ms, in a build whose copies went through the kernel one
 /// by one; they are plain copies with one asking ahead now).
 fn wide_refresh() -> bool {
-    /// 0 off, 1 on, 2 in turn.
-    static MODE: OnceLock<u8> = OnceLock::new();
-    match *MODE.get_or_init(|| match std::env::var("VICTORY_WIDE_REFRESH").as_deref() {
-        Ok("1") => 1,
-        Ok("alt") => 2,
-        _ => 0,
-    }) {
+    split_or_wide("VICTORY_WIDE_REFRESH")
+}
+
+/// Whether a flush of four or more refreshes asks for all of them first,
+/// on the submitting thread, and copies them on the helper threads
+/// (`VICTORY_SPLIT_REFRESH`: on by default, `0` off; `alt`: twenty seconds
+/// with, twenty without, in turn). [`wide_refresh`] spreads each refresh
+/// whole, asking included, and the kernel's askings then stood in line.
+///
+/// Measured (RX 6700 XT, Ryzen 5 5600X, prison cell, Series S path, last
+/// 120 s of 7-minute runs): off 146.2 ms a frame at 5,087 dispatches;
+/// on 137.0 and 136.3 ms at 6,381 and 6,423 dispatches (split1,
+/// split1b). The flush's copying went from about 30 ms to about 8 ms
+/// on the submitting thread; its asking, about 24 ms, stays there.
+fn split_refresh() -> bool {
+    std::env::var_os("VICTORY_SPLIT_REFRESH").is_none_or(|v| v != "0") && split_or_wide_on("VICTORY_SPLIT_REFRESH")
+}
+
+/// [`split_or_wide`] for a switch that is on unless set: unset counts as 1.
+fn split_or_wide_on(name: &'static str) -> bool {
+    if std::env::var_os(name).is_none() {
+        return true;
+    }
+    split_or_wide(name)
+}
+
+/// Microseconds the asking of [`split_refresh`] flushes took (the rest of
+/// their time is the copying).
+pub(crate) static SPLIT_ASK_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A switch of 0 (off), 1 (on) or `alt` (twenty seconds each, in turn),
+/// read once per name.
+fn split_or_wide(name: &'static str) -> bool {
+    static MODES: std::sync::Mutex<Vec<(&'static str, u8)>> = std::sync::Mutex::new(Vec::new());
+    let mode = {
+        let mut modes = MODES.lock().unwrap_or_else(|e| e.into_inner());
+        match modes.iter().find(|(n, _)| *n == name) {
+            Some(&(_, m)) => m,
+            None => {
+                let m = match std::env::var(name).as_deref() {
+                    Ok("1") => 1,
+                    Ok("alt") => 2,
+                    _ => 0,
+                };
+                if m != 0 {
+                    tracing::info!(switch = name, mode = m, "refresh switch");
+                }
+                modes.push((name, m));
+                m
+            }
+        }
+    };
+    match mode {
         0 => false,
         1 => true,
         _ => {
             static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
-            let on = (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs() / 20) % 2 == 1;
-            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-            if LAST.swap(u8::from(on), Ordering::Relaxed) != u8::from(on) {
-                tracing::info!(
-                    "a submission's copies are spread over the helper threads from now (VICTORY_WIDE_REFRESH=alt): {}",
-                    if on { "ON" } else { "off, one after the other as usual" }
-                );
-            }
-            on
+            (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs() / 20) % 2 == 1
         }
     }
 }
@@ -10412,7 +10457,40 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
             preparing(0, started.elapsed().as_micros() as u64);
         }
-        if wide_refresh() && self.refreshes.len() >= 4 {
+        if split_refresh() && self.refreshes.len() >= 4 {
+            // The asking here, one copy after the other (the kernel takes
+            // it one at a time anyway); the copying spread over the helper
+            // threads (`crate::shadow::Shadow::plan_update`).
+            let started = std::time::Instant::now();
+            for (shadow, from, to) in &self.refreshes {
+                Self::brought(&mut self.current, shadow, *from, *to);
+            }
+            let planned: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<crate::shadow::Step>)> = self
+                .refreshes
+                .drain(..)
+                .map(|(shadow, from, to)| {
+                    let steps = shadow.plan_update(from, to - from);
+                    (shadow, steps)
+                })
+                .filter(|(_, steps)| !steps.is_empty())
+                .collect();
+            let asked = started.elapsed();
+            let copied = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let jobs: Vec<Box<dyn FnOnce() + Send>> = planned
+                .into_iter()
+                .map(|(shadow, steps)| {
+                    let copied = copied.clone();
+                    Box::new(move || {
+                        let n = shadow.apply_update(&steps);
+                        copied.fetch_add(n as u64, Ordering::Relaxed);
+                    }) as Box<dyn FnOnce() + Send>
+                })
+                .collect();
+            crate::shadow::wide_run(jobs);
+            SPLIT_ASK_US.fetch_add(asked.as_micros() as u64, Ordering::Relaxed);
+            preparing(0, started.elapsed().as_micros() as u64);
+            preparing(1, copied.load(Ordering::Relaxed));
+        } else if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.

@@ -24,6 +24,20 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+/// One piece of a refresh, as [`Shadow::plan_update`] found it.
+pub(crate) enum Step {
+    /// Watched memory: the pages written since the last copy.
+    Stale {
+        from: usize,
+        to: usize,
+        now: u64,
+        written: Vec<(usize, u64)>,
+        subs: Vec<(usize, u64, u64, u16)>,
+    },
+    /// Memory not watched: copied whole.
+    Whole { from: usize, to: usize },
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
@@ -4192,6 +4206,90 @@ impl Shadow {
             }
         }
         false
+    }
+
+    /// [`Shadow::update`] in two steps (`VICTORY_SPLIT_REFRESH`): the
+    /// asking, here, on the calling thread, and the copying, in
+    /// [`Shadow::apply_update`], which may run on another thread. The
+    /// asking is what goes to the kernel (the write watch, the guards):
+    /// the process's address space takes those one at a time, so a refresh
+    /// spread whole over several threads stood in line there (run 112 and
+    /// wref1 here: 52 -> 68 ms, 165 -> 180 ms a frame). The copying is the
+    /// processor's own work on memory of this copy alone.
+    ///
+    /// A write of the title's between the asking and the copying is in the
+    /// bytes copied (they are read then) and is also noted for the next
+    /// asking, as it is when both run together.
+    pub(crate) fn plan_update(&self, address: usize, len: usize) -> Vec<Step> {
+        let mut steps = Vec::new();
+        if self.place.is_some() {
+            return steps;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return steps;
+        }
+        let mut busy: Vec<(usize, usize)> = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .filter(|&(a, e)| a < to && e > from)
+            .collect();
+        if busy.is_empty() {
+            self.plan_free(from, to, &mut steps);
+            return steps;
+        }
+        busy.sort_unstable();
+        let mut at = from;
+        for (a, e) in busy {
+            if a > at {
+                self.plan_free(at, a, &mut steps);
+            }
+            at = at.max(e);
+        }
+        if at < to {
+            self.plan_free(at, to, &mut steps);
+        }
+        steps
+    }
+
+    /// [`Shadow::update_free`]'s asking: what to copy of `[from, to)`.
+    fn plan_free(&self, from: usize, to: usize, steps: &mut Vec<Step>) {
+        if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+            if crate::watch::light() && self.nothing_new(from, to) {
+                return;
+            }
+            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+                self.watched.store(1, Ordering::Relaxed);
+                let subs = crate::watch::subpages(from, to);
+                steps.push(Step::Stale { from, to, now, written, subs });
+                return;
+            }
+            self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+        }
+        steps.push(Step::Whole { from, to });
+    }
+
+    /// The copying of [`Shadow::plan_update`]'s steps. Returns the bytes
+    /// copied.
+    pub(crate) fn apply_update(&self, steps: &[Step]) -> usize {
+        let mut bytes = 0;
+        for step in steps {
+            match step {
+                Step::Stale { from, to, now, written, subs } => {
+                    bytes += self.copy_stale(*from, *to, *now, written, subs);
+                    self.refresh_check(*from, *to);
+                }
+                Step::Whole { from, to } => {
+                    self.copy(*from, *to);
+                    bytes += to - from;
+                }
+            }
+        }
+        bytes
     }
 
     /// At submission: copies what changed of `[address, address + len)`
