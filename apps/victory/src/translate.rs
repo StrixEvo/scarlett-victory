@@ -312,6 +312,7 @@ pub fn run(
         "containers   {} ({} duplicates skipped)",
         t.containers, t.duplicates
     );
+    println!("dxil bytes   {} emitted in all", DXIL_BYTES.load(Ordering::Relaxed));
     println!(
         "programs     {} translated of {} ({} IR instructions)",
         t.translated, t.programs, t.instructions
@@ -583,6 +584,7 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 let res = match resource::track(&program, &p.layout, p.stage, lanes) {
                     Ok(r) => {
                         tally_resources(&p, &r, t);
+                        reads_line(&example(), &p, &program, &r);
                         Some(r)
                     }
                     Err(ShaderError::Unsupported { offset, what }) => {
@@ -703,6 +705,9 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
     let _ = lock(out).write_all(line.as_bytes());
 }
 
+/// Bytes of every DXIL container emitted (round 5: the size of the read notes).
+static DXIL_BYTES: AtomicUsize = AtomicUsize::new(0);
+
 /// Validates an emitted shader if asked to.
 fn check(
     mut shader: emit::HostShader,
@@ -710,6 +715,7 @@ fn check(
     checks: &mut Checks,
     label: impl Fn() -> String,
 ) {
+    DXIL_BYTES.fetch_add(shader.dxil.len(), Ordering::Relaxed);
     if let Some(keep) = &checks.keep {
         lock(keep).push((label(), shader.clone()));
     }
@@ -958,4 +964,206 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `VICTORY_READS_OUT=<file>` (off unless set; round 4, 2026-11-27): one
+/// CSV line per program whose resources were traced: how each image
+/// descriptor it reads is addressed (a constant slot of a table or of the
+/// heap, a computed one, or a descriptor loaded per lane), and where the
+/// computed indices come from. The read sets texture eviction would use.
+fn reads_line(example: &str, p: &NativeProgram, program: &ir::Program, r: &resource::Resources) {
+    static OUT: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let Some(out) = OUT.get_or_init(|| {
+        let path = std::env::var_os("VICTORY_READS_OUT")?;
+        let new = !std::path::Path::new(&path).exists();
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+        if new {
+            use std::io::Write as _;
+            let _ = writeln!(
+                f,
+                "hash,name,stage,images,table_const,heap_const,table_dyn,heap_dyn,lane,other,root_indexed,dyn_fixed,origins"
+            );
+        }
+        Some(Mutex::new(f))
+    }) else {
+        return;
+    };
+    let hash = example.rsplit_once('#').map_or("", |(_, h)| &h[..h.len().min(16)]);
+    // The program's name in the archive: the word before the hash.
+    let name = example
+        .rsplit_once(" #")
+        .and_then(|(l, _)| l.rsplit(' ').next())
+        .unwrap_or("")
+        .replace(',', " ");
+    // The instruction at a site.
+    let inst = |(b, i): resource::Site| program.blocks.get(b).and_then(|b| b.insts.get(i));
+    let address = |load| r.scalar.iter().find(|s| s.0 == load).map(|s| s.1);
+    // Where a computed term comes from, a few steps back through scalar
+    // arithmetic.
+    fn origin(
+        v: victory_shader::ir::Value,
+        depth: u8,
+        p: &NativeProgram,
+        program: &ir::Program,
+        r: &resource::Resources,
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
+        if let Some(&(_, param, _)) = r.params.iter().find(|x| x.0 == v) {
+            out.insert(format!("root {:?}", p.layout[param].root));
+            return;
+        }
+        if program.inputs.iter().any(|x| x.1 == v) {
+            out.insert("input register".into());
+            return;
+        }
+        for (b, block) in program.blocks.iter().enumerate() {
+            if block.phis.iter().any(|x| x.value == v) {
+                let phi = block.phis.iter().find(|x| x.value == v).unwrap();
+                if depth == 0 {
+                    out.insert("phi".into());
+                    return;
+                }
+                for &a in &phi.args {
+                    if a != v {
+                        origin(a, depth - 1, p, program, r, out);
+                    }
+                }
+                return;
+            }
+            for (i, inst) in block.insts.iter().enumerate() {
+                if !inst.writes.iter().any(|w| w.1 == v) {
+                    continue;
+                }
+                let name = inst.name();
+                if name.starts_with("s_buffer_load") {
+                    // A constant buffer read through its descriptor.
+                    let via = r.descriptors.iter().find(|d| d.site == (b, i)).map(|d| {
+                        d.source
+                            .leaves()
+                            .iter()
+                            .map(|l| match **l {
+                                resource::Source::Loaded { load, .. } => {
+                                    match r.scalar.iter().find(|s| s.0 == load).map(|s| s.1) {
+                                        Some(a) if a.param < p.layout.len() => {
+                                            format!("{:?}", p.layout[a.param].root)
+                                        }
+                                        _ => "?".to_owned(),
+                                    }
+                                }
+                                resource::Source::Built { address, .. } if address.param < p.layout.len() => {
+                                    format!("root {:?}", p.layout[address.param].root)
+                                }
+                                _ => "other".to_owned(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join("+")
+                    });
+                    out.insert(format!("constant buffer via {}", via.unwrap_or_else(|| "?".into())));
+                    return;
+                }
+                if name.starts_with("s_load") {
+                    let from = r.scalar.iter().find(|s| s.0 == (b, i)).map(|s| s.1);
+                    let what = match from {
+                        Some(a) if a.param == resource::CODE => "code table".to_owned(),
+                        Some(a) if a.param < p.layout.len() => format!(
+                            "loaded via {:?}{}",
+                            p.layout[a.param].root,
+                            if a.dynamic.is_some() { " at a computed address" } else { "" }
+                        ),
+                        _ => "loaded from memory".to_owned(),
+                    };
+                    out.insert(what);
+                    return;
+                }
+                if name.starts_with("v_readfirstlane") {
+                    out.insert("one lane's vector value".into());
+                    return;
+                }
+                if name.starts_with("v_") || name.starts_with("global_") || name.starts_with("buffer_") {
+                    out.insert(format!("vector ({name})"));
+                    return;
+                }
+                if depth == 0 {
+                    out.insert(format!("scalar ({name})"));
+                    return;
+                }
+                let mut any = false;
+                for &(reg, a) in &inst.reads {
+                    if matches!(reg, victory_shader::ir::Reg::Scc) || reg == victory_shader::ir::Reg::S(victory_shader::ir::EXEC) {
+                        continue;
+                    }
+                    any = true;
+                    origin(a, depth - 1, p, program, r, out);
+                }
+                if !any {
+                    out.insert("a literal".into());
+                }
+                return;
+            }
+        }
+        out.insert("unknown".into());
+    }
+    let mut n = [0u32; 8];
+    let mut cb_only = 0u32;
+    let mut origins = std::collections::BTreeSet::new();
+    for d in r.descriptors.iter().filter(|d| d.role == resource::Role::Resource) {
+        if !inst(d.site).is_some_and(|i| i.name().starts_with("image_")) {
+            continue;
+        }
+        n[0] += 1;
+        for leaf in d.source.leaves() {
+            match *leaf {
+                resource::Source::Loaded { load, .. } => match address(load) {
+                    Some(a) if a.param < p.layout.len() => {
+                        let heap = p.layout[a.param].root == RootType::ResourceHeap;
+                        let table = p.layout[a.param].root == RootType::Table;
+                        match (table, heap, a.dynamic) {
+                            (true, _, None) => n[1] += 1,
+                            (_, true, None) => n[2] += 1,
+                            (true, _, Some(v)) | (_, true, Some(v)) => {
+                                n[if table { 3 } else { 4 }] += 1;
+                                let mut here = std::collections::BTreeSet::new();
+                                origin(v, 6, p, program, r, &mut here);
+                                // Only constant data (a constant buffer, a root
+                                // constant, a literal): the slot could be worked
+                                // out on the processor when the draw is bound.
+                                let fixed = here.iter().all(|o| {
+                                    o.starts_with("constant buffer") || o.starts_with("root Constants") || o == "a literal"
+                                });
+                                if fixed {
+                                    cb_only += 1;
+                                }
+                                origins.extend(here);
+                            }
+                            _ => {
+                                n[6] += 1;
+                                origins.insert(format!("descriptor via {:?}", p.layout[a.param].root));
+                            }
+                        }
+                    }
+                    _ => n[6] += 1,
+                },
+                resource::Source::Fetched { .. } => n[5] += 1,
+                _ => n[6] += 1,
+            }
+        }
+    }
+    n[7] = r.root_indexed_views.len() as u32;
+    let origins: Vec<String> = origins.into_iter().collect();
+    use std::io::Write as _;
+    let line = format!(
+        "{hash},{name},{:?},{},{},{},{},{},{},{},{},{cb_only},{}
+",
+        p.stage,
+        n[0],
+        n[1],
+        n[2],
+        n[3],
+        n[4],
+        n[5],
+        n[6],
+        n[7],
+        origins.join(";").replace(',', " ")
+    );
+    let _ = lock(out).write_all(line.as_bytes());
 }
