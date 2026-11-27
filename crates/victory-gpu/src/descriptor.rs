@@ -981,14 +981,22 @@ impl View {
     /// The texture object the view is of, if that texture has no host copy
     /// yet (`crate::resource::host_waits`): a slot written with such a
     /// view is left null until the texture is first used.
+    ///
+    /// Only a shader resource view waits. An unordered access view says
+    /// the card will write the texture, and a shader that picks that view
+    /// by index from the heap is no use of the texture: the slot waited for
+    /// a first use that never came, the shader's writes went nowhere and
+    /// the shaders reading the texture read zeros. On the Series S render
+    /// path the characters' per-character depth textures (R16, written
+    /// through such views, read by the skin shaders) stayed without a host
+    /// copy for the whole run and the skin was black (fork issue #923); on
+    /// the Series X path a depth target binding made them first.
+    /// `VICTORY_UAV_WAITS=1`: unordered access views wait too, as before.
     #[cfg(windows)]
     fn waiting_texture(&self) -> Option<usize> {
         match *self {
-            View::Shader(r, _) | View::Unordered(r, _, _)
-                if crate::resource::host_waits(r as This) =>
-            {
-                Some(r)
-            }
+            View::Shader(r, _) if crate::resource::host_waits(r as This) => Some(r),
+            View::Unordered(r, _, _) if uav_waits() && crate::resource::host_waits(r as This) => Some(r),
             _ => None,
         }
     }
@@ -1834,4 +1842,13 @@ mod tests {
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
     }
+}
+
+/// Whether unordered access views of a texture object without a host copy
+/// wait for the texture's first use, as shader resource views do
+/// (`VICTORY_UAV_WAITS=1`; off by default: see `View::waiting_texture`).
+#[cfg(windows)]
+fn uav_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UAV_WAITS").is_some_and(|v| v == "1"))
 }
