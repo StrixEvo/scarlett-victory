@@ -4699,6 +4699,9 @@ fn census_pages() {
     let now = crate::host::moment() >> 32;
     // (resource, start, size, Some((copy bytes, last use frame)))
     let mut list: Vec<(usize, usize, usize, Option<(u64, u64)>)> = Vec::new();
+    // Round 6: per texture, its console layout (one plane, one slice) and
+    // whether the host refused it for room lately.
+    let mut layouts: Vec<(Option<victory_formats::texture::Layout>, bool)> = Vec::new();
     {
         let all = textures();
         for &at in all.iter() {
@@ -4719,6 +4722,10 @@ fn census_pages() {
                 .as_ref()
                 .map(|(host, _)| (host.bytes, r.host.used.load(Relaxed) >> 32));
             list.push((at, r.data() as usize, size, copy));
+            let layout = texture_layout(&r.desc)
+                .filter(|t| t.planes.len() == 1 && t.planes[0].layout.slices == 1)
+                .map(|t| t.planes[0].layout.clone());
+            layouts.push((layout, r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none() && r.host.no_room.load(Relaxed) != 0));
         }
     }
     let made = CENSUS_MADE.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
@@ -4777,6 +4784,78 @@ fn census_pages() {
             mapped += there as u64 * 4096;
             spanned += of as u64 * 4096;
         }
+        // Round 6: by level, for the partly mapped textures with a host copy
+        // and for the ones held for room. Levels lie smallest first (the
+        // tail block at 0, level 0 last). Pattern: k top levels without
+        // pages and the rest all there ("top k missing"); anything else
+        // is "other".
+        let mut by_top: std::collections::BTreeMap<u32, (u64, u64, u64)> = std::collections::BTreeMap::new();
+        let (mut other, mut other_bytes) = (0u64, 0u64);
+        let (mut held, mut held_full, mut held_mapped, mut held_other) = (0u64, 0u64, 0u64, 0u64);
+        for (k, &(_, start, size, copy)) in list.iter().enumerate() {
+            let (Some(layout), refused) = &layouts[k] else {
+                continue;
+            };
+            if copy.is_none() && !*refused {
+                continue;
+            }
+            let mips = &layout.mips;
+            if mips.is_empty() || mips.len() > 32 {
+                continue;
+            }
+            let tail = (layout.first_tail_mip as usize).min(mips.len());
+            let state = |from: u64, to: u64| -> u8 {
+                if to <= from || to as usize > size {
+                    return 2;
+                }
+                let (there, of) = crate::texture::readable(start + from as usize, (to - from) as usize, false);
+                if there == of { 2 } else if there == 0 { 0 } else { 1 }
+            };
+            // Per level: 0 none, 1 part, 2 all; and its bytes.
+            let mut levels: Vec<(u8, u64)> = Vec::new();
+            for (level, m) in mips.iter().enumerate().take(tail) {
+                let end = if level == 0 { layout.slice_size } else { mips[level - 1].offset };
+                levels.push((state(m.offset, end), end.saturating_sub(m.offset)));
+            }
+            if tail < mips.len() {
+                let end = layout.alignment.min(layout.slice_size);
+                levels.push((state(0, end), end));
+            }
+            let all_there = levels.iter().all(|l| l.0 == 2);
+            if copy.is_some() && all_there {
+                continue;
+            }
+            let top = levels.iter().take_while(|l| l.0 == 0).count();
+            let clean = levels[top..].iter().all(|l| l.0 == 2);
+            let mapped: u64 = levels.iter().filter(|l| l.0 == 2).map(|l| l.1).sum();
+            if let Some((bytes, _)) = copy {
+                if clean {
+                    let e = by_top.entry(top as u32).or_insert((0, 0, 0));
+                    e.0 += 1;
+                    e.1 += bytes;
+                    e.2 += mapped;
+                } else {
+                    other += 1;
+                    other_bytes += bytes;
+                }
+            } else {
+                held += 1;
+                held_full += layout.slice_size;
+                held_mapped += mapped;
+                held_other += u64::from(!clean);
+            }
+        }
+        let tops: Vec<String> = by_top
+            .iter()
+            .map(|(k, (n, b, m))| format!("{k}:{n}/{}MB->{}MB", b >> 20, m >> 20))
+            .collect();
+        tracing::info!(
+            "MIP CENSUS (temporary) frame {now}: host copies not all mapped, by top levels without pages (count/copy MB->mapped levels MB) {};              other patterns {other}/{}MB; refused for room without a copy: {held}, {}MB whole, {}MB in mapped levels, {held_other} not top-missing",
+            tops.join(" "),
+            other_bytes >> 20,
+            held_full >> 20,
+            held_mapped >> 20
+        );
         let cell = |s: usize| {
             let (u, n) = (table[s][1], table[s][0]);
             format!("{}/{}MB (used {}/{}MB, not {}/{}MB)", u.0 + n.0, (u.1 + n.1) >> 20, u.0, u.1 >> 20, n.0, n.1 >> 20)
