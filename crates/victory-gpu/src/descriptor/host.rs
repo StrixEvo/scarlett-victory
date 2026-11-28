@@ -2973,6 +2973,26 @@ impl HostHeap {
                 self.made_now[index as usize].store(made[index as usize], std::sync::atomic::Ordering::Release);
                 return Some(view);
             }
+            // Round 7 (`VICTORY_KEEP_SHOWN`, off): the title wrote a
+            // placed texture view the host has not uploaded yet into a slot
+            // that shows a texture: the slot goes on showing the old one
+            // until the texture pass uploads the new and makes the slot
+            // (the write queued it, due now). Made now, it showed nothing
+            // or zeros until then: the faces, posters and books of the
+            // cell went black for seconds and came back (round 7, run
+            // r7on1), every time the title streamed in another view.
+            if !for_draw
+                && !later
+                && let Some(mode) = keep_shown()
+                && !placed_ready(&view)
+                && view_at(made[index as usize] as u32, (made[index as usize] >> 32) as u32)
+                    .is_some_and(|old| keeps_showing(mode, &old, &view))
+                && !self.shows_nothing(index)
+            {
+                KEPT_SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.made_now[index as usize].store(made[index as usize], std::sync::atomic::Ordering::Release);
+                return Some(view);
+            }
             made[index as usize] = if later { 0 } else { key };
             #[cfg(feature = "diagnostics")]
             mirror_how(if later { MIRROR_LATER } else { MIRROR_MADE });
@@ -4509,6 +4529,51 @@ pub(crate) static KEPT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 fn keep_views() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_VIEWS").is_none_or(|v| v != "0"))
+}
+
+/// Round 7: writes of a slot that kept showing its old texture
+/// (`VICTORY_KEEP_SHOWN`), since the start.
+pub(crate) static KEPT_SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Round 7: `VICTORY_KEEP_SHOWN` (off by default). `1`: a slot the title
+/// writes with a view of the placed texture it shows, whose new contents
+/// the host has not uploaded, keeps showing the old view until the texture
+/// pass makes the new one; `2`: also with a view of another placed texture
+/// of the same dimension and view format (a material's map swapped for
+/// another).
+fn keep_shown() -> Option<u8> {
+    static MODE: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_KEEP_SHOWN").as_deref() {
+        Ok("1") => Some(1),
+        Ok("2") => Some(2),
+        _ => None,
+    })
+}
+
+/// Whether slot content `old` may stand in for `new` until `new` is made
+/// ([`keep_shown`] mode `mode`).
+fn keeps_showing(mode: u8, old: &View, new: &View) -> bool {
+    match (old, new) {
+        (View::Placed(false, r, d), View::Placed(false, nr, nd)) if r[0] != 1 && nr[0] != 1 => {
+            same_placed_texture(old, new) || (mode >= 2 && r[0] == nr[0] && d[0] == nd[0] && d[1] == nd[1])
+        }
+        _ => false,
+    }
+}
+
+/// Whether placed texture view `view` can be shown as it is: its host copy
+/// is made and a list uploaded its contents since they last changed. Any
+/// other view: true (nothing to wait for here).
+fn placed_ready(view: &View) -> bool {
+    let View::Placed(false, resource, desc) = view else {
+        return true;
+    };
+    if resource[0] == 1 {
+        return true;
+    }
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    crate::resource::texture_at_made(address, resource)
+        .is_some_and(|t| crate::resource::has_host_copy(t) && crate::texture::uploaded_clean(t))
 }
 
 /// Whether both are shader views of one texture the title placed in
