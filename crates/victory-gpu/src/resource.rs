@@ -2354,9 +2354,30 @@ fn host_texture_as(
     }
     let texture = texture.ok_or(NoTexture::Refused)?;
     crate::host::name(&texture, || {
-        format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
+        // Round 11: a number of its own, so that a removal report can tell
+        // which host copy a name is.
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("texture #{n} {}x{} f{} flags {:#x}{}", d.width, d.height, d.format, d.flags, if reserved { " reserved" } else { "" })
     });
     Ok(texture)
+}
+
+/// Round 11: the host copy of title texture `this` if it is made, without
+/// making it or counting a use (`VICTORY_KEEP_SHOWN`'s hold).
+#[cfg(windows)]
+pub(crate) fn host_copy_made(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() {
+        return None;
+    }
+    hosted(this, false).map(|made| made.0)
+}
+
+/// Round 11: the name a host object was given ([`crate::host::name`]), or
+/// "unnamed".
+#[cfg(windows)]
+pub(crate) fn host_name(object: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> String {
+    crate::host::object_name(object)
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -2836,7 +2857,7 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
 /// The resource [`texture_at`] made for a texture placed at `address` with
 /// the description `desc`, if it has made one: never made here (for the
 /// frame listing, which must not count as a use).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;

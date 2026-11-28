@@ -598,6 +598,27 @@ pub(crate) fn sync_line(frames: f64) {
     }
 }
 
+/// Round 11, for a removal report: per shader-visible view heap, the slots
+/// that hold an older texture's host copy (`VICTORY_KEEP_SHOWN=2`) and a
+/// few of those textures' names. Takes no lock that waits.
+#[cfg(windows)]
+pub(crate) fn kept_hosts_report() -> String {
+    let Ok(heaps) = SHADER_HEAPS.try_read() else {
+        return "kept slots: the heaps' list was busy".into();
+    };
+    let mut text = String::new();
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(Some(host)) = heap.host.get()
+            && !heap.samplers()
+        {
+            text.push_str(&format!("; heap {}: {}", host.id(), host.kept_hosts_text(8)));
+        }
+    }
+    text
+}
+
 /// Whether [`sync_heaps`] hands a changed page's records to the host heap
 /// in one go (`host::HostHeap::mirror_copied_page`). On by default: the
 /// same records are mirrored either way. `VICTORY_HEAP_SYNC_PAGE=0`: one

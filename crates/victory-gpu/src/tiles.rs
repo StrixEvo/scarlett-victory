@@ -204,8 +204,12 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
                 tracing::warn!(error = %e, "no heap for texture levels given on demand: those levels stay empty");
                 return None;
             }
+            let made = made?;
+            // Round 11: named for device-removed data (a fault in its tiles
+            // is listed by this name).
+            crate::host::name(&made, || format!("levels-on-demand tile heap {} MB", u64::from(HEAP_TILES) * TILE >> 20));
             let fresh = Heap {
-                heap: made?,
+                heap: made,
                 free: vec![(0, HEAP_TILES)],
             };
             STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);

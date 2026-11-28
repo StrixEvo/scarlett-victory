@@ -99,6 +99,14 @@ pub(crate) struct HostHeap {
     /// read there is a GPU page fault (the console reads stale memory).
     /// In [`KEPT_PIECES`] pieces, each behind its own lock.
     kept: Vec<Mutex<Vec<Option<ID3D12Resource>>>>,
+    /// Round 11 (`VICTORY_KEEP_SHOWN=2`): for a slot that goes on showing
+    /// the texture of an older record, that texture's host copy, held whole
+    /// (its tiles too, `crate::tiles::Tiled`) until the slot is made again
+    /// ([`HostHeap::keep`] lets it go, retired). In [`KEPT_PIECES`] pieces
+    /// by slot, as `kept`; `kept_hosts_n` counts the held ones, so that
+    /// `keep` takes no lock while there are none.
+    kept_hosts: Vec<Mutex<std::collections::HashMap<u32, std::sync::Arc<crate::resource::HostTexture>>>>,
+    kept_hosts_n: std::sync::atomic::AtomicUsize,
     /// Without [`heap_locks`]: the one line every `keep` stands in, as
     /// when `kept` was behind one lock.
     kept_one: Mutex<()>,
@@ -1305,6 +1313,8 @@ impl HostHeap {
             kept: (0..KEPT_PIECES)
                 .map(|_| Mutex::new(vec![None; (count + extra).div_ceil(KEPT_PIECES) as usize]))
                 .collect(),
+            kept_hosts: (0..KEPT_PIECES).map(|_| Mutex::new(std::collections::HashMap::new())).collect(),
+            kept_hosts_n: std::sync::atomic::AtomicUsize::new(0),
             kept_one: Mutex::new(()),
             next: Mutex::new((0, vec![false; DYNAMIC as usize])),
             free: std::sync::atomic::AtomicU32::new(DYNAMIC),
@@ -1510,6 +1520,46 @@ impl HostHeap {
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
         let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame))
+    }
+
+    /// Round 11 (`VICTORY_KEEP_SHOWN=2`): holds, for slot `index`, the host
+    /// copy of the placed texture `old` (the view the slot shows) until the
+    /// slot is made again. False if that texture has no host copy now: the
+    /// slot is then not to be kept.
+    fn hold_shown(&self, index: u32, old: &View) -> bool {
+        let View::Placed(false, r, d) = old else {
+            return false;
+        };
+        let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+        let Some(copy) = crate::resource::texture_at_made(address, r).and_then(crate::resource::host_copy_made) else {
+            KEPT_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        };
+        let mut held = self.kept_hosts[(index % KEPT_PIECES) as usize].lock().unwrap_or_else(|e| e.into_inner());
+        if held.insert(index, copy).is_none() {
+            self.kept_hosts_n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// Round 11, for a removal report: slots holding an older texture's host
+    /// copy, and the names of up to `n` of those textures (as
+    /// `crate::host::name` gave them).
+    pub(crate) fn kept_hosts_text(&self, n: usize) -> String {
+        let mut names = Vec::new();
+        for piece in &self.kept_hosts {
+            let Ok(held) = piece.try_lock() else { continue };
+            for copy in held.values() {
+                if names.len() >= n {
+                    break;
+                }
+                names.push(crate::resource::host_name(&copy.texture));
+            }
+        }
+        format!(
+            "{} slots hold an older texture's host copy (VICTORY_KEEP_SHOWN=2); e.g. {names:?}",
+            self.kept_hosts_n.load(std::sync::atomic::Ordering::Relaxed)
+        )
     }
 
     /// Whether host slot `index` shows no resource (round 7).
@@ -2494,6 +2544,19 @@ impl HostHeap {
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         #[cfg(feature = "diagnostics")]
         LOCKS[10].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Round 11: a host copy held for this slot while it showed an older
+        // record's texture goes now, retired as the slot's old resource is
+        // (a running submission may still read it through this slot).
+        if self.kept_hosts_n.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            let held = self.kept_hosts[(index % KEPT_PIECES) as usize]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&index);
+            if let Some(held) = held {
+                self.kept_hosts_n.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                crate::host::retire(held);
+            }
+        }
         let piece = &self.kept[(index % KEPT_PIECES) as usize];
         let at = (index / KEPT_PIECES) as usize;
         if heap_locks() {
@@ -3027,10 +3090,17 @@ impl HostHeap {
             // the new one.
             let old = view_at(made[index as usize] as u32, (made[index as usize] >> 32) as u32);
             let same = old.as_ref().is_some_and(|old| same_placed_texture(old, &view));
-            let like = !same
+            let mut like = !same
                 && keep_shown().is_some_and(|m| m >= 2)
                 && old.as_ref().is_some_and(|old| keeps_showing(2, old, &view))
                 && !self.shows_nothing(index);
+            // Round 11: the slot holds the old texture's host copy whole
+            // while it shows it (its tiles are given back when the copy
+            // goes: `crate::tiles::Tiled`'s drop). No host copy any more:
+            // not kept (what the slot shows may have lost its tiles).
+            if like && later && keep_views() {
+                like = old.as_ref().is_some_and(|old| self.hold_shown(index, old));
+            }
             if later && keep_views() && (same || like) {
                 if like {
                     KEPT_SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4601,6 +4671,10 @@ fn keep_views() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_VIEWS").is_none_or(|v| v != "0"))
 }
 
+/// Round 11: keeps of another texture's view turned down because that
+/// texture had no host copy any more (`VICTORY_KEEP_SHOWN=2`), since the start.
+pub(crate) static KEPT_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Round 8: writes of a slot with a view of another texture that kept
 /// showing the old one (`VICTORY_KEEP_SHOWN=2`), since the start.
 pub(crate) static KEPT_SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -4610,6 +4684,11 @@ pub(crate) static KEPT_SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// view format keeps showing the old one until the new is made, as a view
 /// of the same texture does already ([`keep_views`]). `1` is the same as
 /// off (that case is the default).
+/// Round 11: whether `VICTORY_KEEP_SHOWN=2` is on.
+pub(crate) fn keep_shown_on() -> bool {
+    keep_shown().is_some_and(|m| m >= 2)
+}
+
 fn keep_shown() -> Option<u8> {
     static MODE: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_KEEP_SHOWN").as_deref() {

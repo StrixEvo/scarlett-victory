@@ -1038,6 +1038,11 @@ pub(crate) fn log_removal_context() {
     // a submission; a removal found anywhere else (a view being made, a
     // tile mapped) printed none of it. Without the lookups in our own
     // tables: whoever calls may hold their locks.
+    // Round 11: what slots kept showing an older record's texture
+    // (`VICTORY_KEEP_SHOWN=2`), to match against the freed allocations.
+    if crate::descriptor::host::keep_shown_on() {
+        tracing::error!("when the host device went, kept slots{}", crate::descriptor::kept_hosts_report());
+    }
     if dred_any()
         && !DATA_SAID.load(Ordering::Relaxed)
         && let Some(host) = host()
@@ -2490,6 +2495,23 @@ pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
         // SAFETY: a plain call on a live object.
         let _ = unsafe { object.SetName(&windows::core::HSTRING::from(text())) };
     }
+}
+
+/// Round 11: the name `object` was given ([`name`]), or "unnamed".
+pub(crate) fn object_name(object: &impl Interface) -> String {
+    use windows::Win32::Graphics::Direct3D::WKPDID_D3DDebugObjectNameW;
+    let Ok(object) = object.cast::<ID3D12Object>() else {
+        return "unnamed".into();
+    };
+    let mut buf = [0u16; 128];
+    let mut size = (buf.len() * 2) as u32;
+    // SAFETY: a plain query into a buffer of `size` bytes of ours.
+    let got = unsafe { object.GetPrivateData(&WKPDID_D3DDebugObjectNameW, &mut size, Some(buf.as_mut_ptr().cast())) };
+    if got.is_err() || size == 0 {
+        return "unnamed".into();
+    }
+    let n = (size as usize / 2).min(buf.len());
+    String::from_utf16_lossy(&buf[..n]).trim_end_matches(' ').to_owned()
 }
 
 /// As [`name`], for an object made while frames are drawn (a list's upload
@@ -11320,6 +11342,12 @@ impl Meter {
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed),
                 crate::descriptor::host::KEPT_SHOWN.load(Ordering::Relaxed)
             );
+            if crate::descriptor::host::keep_shown_on() {
+                tracing::info!(
+                    "VICTORY_KEEP_SHOWN=2 since the start: {} keeps turned down as the old texture had no host copy any more",
+                    crate::descriptor::host::KEPT_REFUSED.load(Ordering::Relaxed)
+                );
+            }
             tracing::info!(
                 "copies left out since the start because both sides were one host texture: {}",
                 crate::list::SELF_COPIES.load(Ordering::Relaxed)
