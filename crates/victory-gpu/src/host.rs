@@ -10769,6 +10769,71 @@ fn copy_fill(dst: *mut u8, src: *const u8, len: usize) {
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    // Round 12 (`VICTORY_COPY_WIDE=1`, off): a big copy into host memory
+    // in pieces on the wide threads, each piece as any copy (the kernel's
+    // copy where a page is not there). 8.8 ms a frame of the submitting
+    // thread was these copies (run perf1).
+    if !title_dst && len >= COPY_WIDE_LEAST && copy_wide() {
+        let pieces = (len / (1 << 20)).clamp(2, 4);
+        let step = (len / pieces).next_multiple_of(64 << 10);
+        let (d, s) = (dst as usize, src as usize);
+        let jobs: Vec<Box<dyn FnOnce() + Send>> = (0..len)
+            .step_by(step)
+            .map(|at| {
+                let n = step.min(len - at);
+                Box::new(move || copy_mapped_one(( d + at) as *mut u8, (s + at) as *const u8, n, false)) as Box<dyn FnOnce() + Send>
+            })
+            .collect();
+        COPY_WIDE[0].fetch_add(1, Ordering::Relaxed);
+        COPY_WIDE[1].fetch_add(len as u64, Ordering::Relaxed);
+        crate::shadow::wide_run(jobs);
+        return;
+    }
+    copy_mapped_one(dst, src, len, title_dst);
+}
+
+/// Round 12: copies at least this long are split by [`copy_mapped`]
+/// (`VICTORY_COPY_WIDE=1`).
+const COPY_WIDE_LEAST: usize = 4 << 20;
+
+/// Round 12: `VICTORY_COPY_WIDE=1` (off by default).
+fn copy_wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_WIDE").is_some_and(|v| v == "1"))
+}
+
+/// Round 12, since the start: copies [`copy_mapped`] split, and their bytes.
+pub(crate) static COPY_WIDE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(test)]
+mod copy_wide_tests {
+    /// A copy split into pieces lands byte for byte as one copy does, at
+    /// every length around the pieces' edges.
+    #[test]
+    fn split_copy_matches_whole_copy() {
+        for len in [4 << 20, (4 << 20) + 1, (5 << 20) - 3, 9 << 20] {
+            let src: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+            let mut whole = vec![0u8; len];
+            let mut split = vec![0u8; len];
+            super::copy_mapped_one(whole.as_mut_ptr(), src.as_ptr(), len, false);
+            let pieces = (len / (1 << 20)).clamp(2, 4);
+            let step = (len / pieces).next_multiple_of(64 << 10);
+            let (d, s) = (split.as_mut_ptr() as usize, src.as_ptr() as usize);
+            let jobs: Vec<Box<dyn FnOnce() + Send>> = (0..len)
+                .step_by(step)
+                .map(|at| {
+                    let n = step.min(len - at);
+                    Box::new(move || super::copy_mapped_one((d + at) as *mut u8, (s + at) as *const u8, n, false)) as Box<dyn FnOnce() + Send>
+                })
+                .collect();
+            crate::shadow::wide_run(jobs);
+            assert!(whole == src && split == src, "length {len}");
+        }
+    }
+}
+
+/// [`copy_mapped`] of one piece, on the calling thread.
+fn copy_mapped_one(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
@@ -11342,6 +11407,13 @@ impl Meter {
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed),
                 crate::descriptor::host::KEPT_SHOWN.load(Ordering::Relaxed)
             );
+            if copy_wide() {
+                tracing::info!(
+                    "copies of title memory split over the wide threads (VICTORY_COPY_WIDE=1), since the start: {} copies, {} MB",
+                    COPY_WIDE[0].load(Ordering::Relaxed),
+                    COPY_WIDE[1].load(Ordering::Relaxed) >> 20
+                );
+            }
             if crate::descriptor::host::keep_shown_on() {
                 tracing::info!(
                     "VICTORY_KEEP_SHOWN=2 since the start: {} keeps turned down as the old texture had no host copy any more",
