@@ -31,6 +31,8 @@ mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod cpu_reads;
 pub mod descriptor;
+#[cfg(windows)]
+pub mod port_descriptors;
 pub mod device;
 #[cfg(windows)]
 mod drvwatch;

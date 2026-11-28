@@ -2731,6 +2731,44 @@ impl HostHeap {
     /// the count of slots "left to the draws" is now of records that
     /// changed, not of every record on the page. The slots to mirror are
     /// made after the page's walk, in slot order as before.
+    /// Round 9 (`VICTORY_PORT_DESCRIPTORS`' fallback): of the records of
+    /// `slots` in `page` (bytes read from title address `from` on), the ones
+    /// that are not the record last seen there, each with whether it is a
+    /// view record; read only (`mirror_copied_page` makes them after).
+    pub(crate) fn changed_records(
+        &self,
+        slots: std::ops::Range<u64>,
+        (start, step): (u64, u64),
+        from: usize,
+        page: &[u8],
+    ) -> Vec<(u32, bool)> {
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for index in slots {
+            let handle = start + index * step;
+            let Some(at) = (handle as usize).checked_sub(from) else {
+                continue;
+            };
+            let Some(record) = page.get(at..at + step as usize) else {
+                continue;
+            };
+            let last = copied.get(index as usize).copied().unwrap_or(0);
+            let print = record_print(record) | 1;
+            if last == print || (last == 0 && record.iter().all(|&b| b == 0)) {
+                continue;
+            }
+            let view = record.get(..4).is_some_and(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]) == VIEW_TAG);
+            out.push((index as u32, view));
+        }
+        out
+    }
+
+    /// Round 9: whether title slot `index` was a draw's table's lately
+    /// ([`HostHeap::tabled_lately`]).
+    pub(crate) fn tabled_recently(&self, index: u32, frame: u64) -> bool {
+        self.tabled_lately(index, frame)
+    }
+
     pub(crate) fn mirror_copied_page(
         &self,
         slots: std::ops::Range<u64>,

@@ -2074,6 +2074,9 @@ fn install() {
         // (then it is ours again, not read-only for some other reason).
         let mut g = guards();
         if open(&mut g, at, at + 1) {
+            // Round 9: who wrote a block of the marked view heap, for
+            // `VICTORY_PORT_DESCRIPTORS`' fallback (nothing without it).
+            crate::port_descriptors::faulted(at, r.ExceptionAddress as usize);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::GuardFaults, 1);
             crate::framelog::add(crate::framelog::T::GuardFaults, 1);

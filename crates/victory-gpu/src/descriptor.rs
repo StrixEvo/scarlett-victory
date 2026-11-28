@@ -158,6 +158,9 @@ fn mirror(handle: u64) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
+    // Round 9 (`VICTORY_PORT_DESCRIPTORS`): the heap pass looks at the
+    // record again with the title's own (VIctory-linux's renderer port 2).
+    crate::port_descriptors::mark(handle);
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
@@ -210,6 +213,17 @@ pub(crate) fn sync_heaps() {
         } else {
             end as usize
         };
+        // Round 9 (`VICTORY_PORT_DESCRIPTORS=1`): the slots the title's
+        // patched stores and our calls marked, in place of the changed
+        // pages, and a few of the pages the watch says were written, looked
+        // at whole as before (the fallback).
+        if crate::port_descriptors::adopted(start) {
+            let (p, l, m) = sync_marked(host, written, (start, end, step), mirrored_count, &mut page_bytes);
+            pages += p;
+            looked += l;
+            mirrored += m;
+            continue;
+        }
         let asking = std::time::Instant::now();
         let ranges = written.take(start as usize, looked_end);
         SYNC_PARTS[0].fetch_add(asking.elapsed().as_micros() as u64, Relaxed);
@@ -265,6 +279,86 @@ pub(crate) fn sync_heaps() {
     for (count, n) in SYNCED.iter().zip([pages, looked, mirrored, started.elapsed().as_micros() as u64]) {
         count.fetch_add(n, Relaxed);
     }
+}
+
+/// [`sync_heaps`] for the heap whose slots are marked
+/// (`crate::port_descriptors`): the marked runs grouped by 64 KiB page,
+/// each touched page read once from its first marked record to its last,
+/// and only the marked records compared and made
+/// (`HostHeap::mirror_copied_page`); then the fallback's pages read whole,
+/// their records that changed with no mark first counted
+/// (`port_descriptors::missed`), then made as before. Returns pages read,
+/// records looked at, records made.
+#[cfg(windows)]
+fn sync_marked(
+    host: &host::HostHeap,
+    written: &crate::watch::Tracked,
+    (start, end, step): (u64, u64, u64),
+    mirrored_count: u32,
+    page_bytes: &mut Vec<u8>,
+) -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let frame = crate::frame::current();
+    let (mut pages, mut looked, mut mirrored) = (0u64, 0u64, 0u64);
+    let page_of = |slot: u64| (start + slot * step) as usize & !(crate::watch::PAGE - 1);
+    // Runs of slots, cut at page ends, by page.
+    let mut by_page: Vec<(usize, Vec<std::ops::Range<u64>>)> = Vec::new();
+    for (first, n) in crate::port_descriptors::take(start).unwrap_or_default() {
+        let (mut a, b) = (u64::from(first), (u64::from(first) + u64::from(n)).min(u64::from(mirrored_count)));
+        while a < b {
+            let page = page_of(a);
+            let page_end_slot = ((page + crate::watch::PAGE) as u64 - start) / step;
+            let cut = b.min(page_end_slot.max(a + 1));
+            match by_page.last_mut() {
+                Some((p, runs)) if *p == page => runs.push(a..cut),
+                _ => by_page.push((page, vec![a..cut])),
+            }
+            a = cut;
+        }
+    }
+    for (_, runs) in &by_page {
+        let (lo, hi) = (runs[0].start, runs[runs.len() - 1].end);
+        let from = (start + lo * step) as usize;
+        let to = (start + hi * step) as usize;
+        page_bytes.resize(to - from, 0);
+        let reading = std::time::Instant::now();
+        let read = crate::host::read_into(from as *const u8, page_bytes);
+        SYNC_PARTS[1].fetch_add(reading.elapsed().as_micros() as u64, Relaxed);
+        if !read {
+            continue;
+        }
+        pages += 1;
+        for run in runs {
+            let (seen, made) = host.mirror_copied_page(run.clone(), (start, step), from, page_bytes);
+            looked += seen;
+            mirrored += made;
+        }
+    }
+    if crate::port_descriptors::ask_due(frame) {
+        let asking = std::time::Instant::now();
+        let taken = written.take(start as usize, end as usize);
+        SYNC_PARTS[0].fetch_add(asking.elapsed().as_micros() as u64, Relaxed);
+        crate::port_descriptors::asked(&taken);
+    }
+    for page in crate::port_descriptors::to_check(frame) {
+        let checking = std::time::Instant::now();
+        let (from, to) = (page.max(start as usize), (page + crate::watch::PAGE).min(end as usize));
+        page_bytes.resize(to - from, 0);
+        if !crate::host::read_into(from as *const u8, page_bytes) {
+            continue;
+        }
+        pages += 1;
+        let slots = changed_slots(from, to, start as usize, step, mirrored_count);
+        for (index, view) in host.changed_records(slots.clone(), (start, step), from, page_bytes) {
+            let tabled = host.tabled_recently(index, frame);
+            crate::port_descriptors::missed(index, start + u64::from(index) * step, view, tabled);
+        }
+        let (seen, made) = host.mirror_copied_page(slots, (start, step), from, page_bytes);
+        looked += seen;
+        mirrored += made;
+        crate::port_descriptors::CHECKED[4].fetch_add(checking.elapsed().as_nanos() as u64, Relaxed);
+    }
+    (pages, looked, mirrored)
 }
 
 /// Whether a submission's pass over the title's view heaps ([`sync_heaps`])
@@ -445,6 +539,8 @@ pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync
 /// Nothing while no heap page changed.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
+    // Round 9: what `VICTORY_PORT_DESCRIPTORS` did.
+    crate::port_descriptors::line(frames);
     let [pages, looked, mirrored, micros] = [0, 1, 2, 3].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if pages == 0 {
         return;
@@ -540,6 +636,8 @@ impl Drop for Heap {
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
         drop(heaps);
+        // Round 9: nothing more is marked for it (`VICTORY_PORT_DESCRIPTORS`).
+        crate::port_descriptors::let_go(self.start);
         // Its run of title-memory views goes with it: a heap made later at
         // the same address must not find this one's run (fork pull request
         // #589, AscilCH).
@@ -737,7 +835,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     shapes: Vec::new(),
     shape_index: std::collections::BTreeMap::new(),
 });
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say
@@ -1429,6 +1527,12 @@ pub(crate) extern "system" fn create_heap(
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.push((start, start + size, at));
+    }
+    // Round 9 (`VICTORY_PORT_DESCRIPTORS`): the title's own record stores
+    // tell this heap's slots (the first placed shader-visible view heap).
+    #[cfg(windows)]
+    if placed && visible && desc.kind == VIEWS_KIND {
+        crate::port_descriptors::adopt(start, desc.count);
     }
     #[cfg(not(windows))]
     let _ = visible;
