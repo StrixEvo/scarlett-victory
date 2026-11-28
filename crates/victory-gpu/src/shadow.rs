@@ -1995,6 +1995,13 @@ pub(crate) fn wide_scoped<'a>(workers: &'static Workers, jobs: Vec<Box<dyn FnOnc
     }
 }
 
+/// Round 12: [`wide_scoped`] on the kept threads of [`wide`], for host
+/// work that borrows from its caller (the heap pass's records,
+/// `descriptor::host::HostHeap::mirror_batch`).
+pub(crate) fn wide_borrowed<'a>(jobs: Vec<Box<dyn FnOnce() + Send + 'a>>) {
+    wide_scoped(workers(), jobs);
+}
+
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
 

@@ -2916,7 +2916,7 @@ impl HostHeap {
                 let one = std::time::Instant::now();
                 self.mirror(index, handle, false);
                 #[cfg(feature = "diagnostics")]
-                mirror_counted(one.elapsed().as_micros() as u64);
+                mirror_counted(one.elapsed().as_nanos() as u64);
             }
         }
         super::SYNC_PARTS[2].fetch_add((making - walking).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -3016,6 +3016,41 @@ impl HostHeap {
         // Round 11 (`VICTORY_MADE_PIECES`): each record under its own
         // slot's piece.
         if self.made.pieces() > 1 {
+            // Round 12 (`VICTORY_PASS_THREADS=<n>`, off): the records in
+            // `n` groups by piece, on the kept threads of the wide pool and
+            // this one; records of different pieces do not wait for each
+            // other. (The render thread waits for this pass.)
+            let threads = pass_threads();
+            if threads > 1 && due.len() >= 512 {
+                let pieces = self.made.pieces();
+                let mut groups: Vec<Vec<(u32, u64)>> = vec![Vec::new(); threads];
+                for &(index, handle) in due {
+                    if index < self.count {
+                        groups[((index % pieces) as usize) % threads].push((index, handle));
+                    }
+                }
+                PASS_SPLIT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                PASS_SPLIT[1].fetch_add(due.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                let jobs: Vec<Box<dyn FnOnce() + Send + '_>> = groups
+                    .into_iter()
+                    .filter(|g| !g.is_empty())
+                    .map(|group| {
+                        Box::new(move || {
+                            for (index, handle) in group {
+                                #[cfg(feature = "diagnostics")]
+                                MIRROR_HOW.with(|how| how.set(MIRROR_UNSET));
+                                #[cfg(feature = "diagnostics")]
+                                let one = std::time::Instant::now();
+                                let _ = self.mirror(index, handle, false);
+                                #[cfg(feature = "diagnostics")]
+                                mirror_counted(one.elapsed().as_nanos() as u64);
+                            }
+                        }) as Box<dyn FnOnce() + Send + '_>
+                    })
+                    .collect();
+                crate::shadow::wide_borrowed(jobs);
+                return;
+            }
             for &(index, handle) in due {
                 if index < self.count {
                     #[cfg(feature = "diagnostics")]
@@ -3024,7 +3059,7 @@ impl HostHeap {
                     let one = std::time::Instant::now();
                     let _ = self.mirror(index, handle, false);
                     #[cfg(feature = "diagnostics")]
-                    mirror_counted(one.elapsed().as_micros() as u64);
+                    mirror_counted(one.elapsed().as_nanos() as u64);
                 }
             }
             return;
@@ -3062,7 +3097,7 @@ impl HostHeap {
                 let _ = self.mirror_in(&mut made, index, handle, false, [tag, i, generation]);
             }
             #[cfg(feature = "diagnostics")]
-            mirror_counted(one.elapsed().as_micros() as u64);
+            mirror_counted(one.elapsed().as_nanos() as u64);
         }
     }
 
@@ -3110,7 +3145,7 @@ impl HostHeap {
             }
             #[cfg(feature = "diagnostics")]
             if mirror_timing() {
-                MIRROR_US[0].fetch_add(noting.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+                MIRROR_US[0].fetch_add(noting.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
@@ -3199,8 +3234,8 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             if mirror_timing() {
                 use std::sync::atomic::Ordering::Relaxed;
-                MIRROR_US[1].fetch_add((keeping - creating).as_micros() as u64, Relaxed);
-                MIRROR_US[2].fetch_add(keeping.elapsed().as_micros() as u64, Relaxed);
+                MIRROR_US[1].fetch_add((keeping - creating).as_nanos() as u64, Relaxed);
+                MIRROR_US[2].fetch_add(keeping.elapsed().as_nanos() as u64, Relaxed);
             }
             // After the slot is made and kept: a reader without the lock
             // takes the record as made only once it is.
@@ -4724,6 +4759,20 @@ pub(crate) struct MadeSlots {
     pieces: Vec<Mutex<Vec<u64>>>,
 }
 
+/// Round 12: `VICTORY_PASS_THREADS=<n>` (off by default: 1): with
+/// `VICTORY_MADE_PIECES` above 1, the heap pass's records are made in `n`
+/// groups by piece at once ([`HostHeap::mirror_batch`]).
+fn pass_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_PASS_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1usize).clamp(1, 16)
+    })
+}
+
+/// Round 12, since the start: batches the heap pass split over threads,
+/// and their records (`VICTORY_PASS_THREADS`).
+pub(crate) static PASS_SPLIT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Round 11: `VICTORY_MADE_PIECES=<n>`, 1 (one lock) if not given.
 fn made_pieces() -> u32 {
     static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -5264,6 +5313,52 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Round 12: the heap pass's records made on several threads at once,
+    /// by piece (`VICTORY_MADE_PIECES=64`, `VICTORY_PASS_THREADS=4`), while
+    /// other threads make the same slots one by one, as draws do: no
+    /// deadlock, no panic, and every slot ends as its record says (none of
+    /// these records is a view of ours, so every slot ends null).
+    #[cfg(windows)]
+    #[test]
+    fn the_pass_makes_records_on_threads_by_piece() {
+        // SAFETY: set before the switches are first read in this process;
+        // the test is skipped if they were read otherwise already.
+        unsafe {
+            std::env::set_var("VICTORY_MADE_PIECES", "64");
+            std::env::set_var("VICTORY_PASS_THREADS", "4");
+        }
+        let Some(heap) = HostHeap::new(false, 8192) else {
+            return; // no host GPU
+        };
+        if heap.made.pieces() != 64 || pass_threads() != 4 {
+            return; // switches read before this test
+        }
+        // Title records: 32 bytes each, none a view of ours (some tagged
+        // as views whose entries do not exist).
+        let records: Vec<[u32; 8]> = (0..8192u32)
+            .map(|i| if i % 3 == 0 { [VIEW_TAG, 0x00ff_fff0 + (i & 15), 0x3fff_fff0, 0, 0, 0, 0, 0] } else { [i, i ^ 0x5a5a, 0, 0, 0, 0, 0, 0] })
+            .collect();
+        let due: Vec<(u32, u64)> = (0..8192u32).map(|i| (i, std::ptr::from_ref(&records[i as usize]) as u64)).collect();
+        std::thread::scope(|scope| {
+            for t in 0..3u32 {
+                let (heap, due) = (&heap, &due);
+                scope.spawn(move || {
+                    for round in 0..4u32 {
+                        if t == 0 {
+                            heap.mirror_batch(due);
+                        } else {
+                            for &(index, handle) in due.iter().skip(((t + round) % 7) as usize).step_by(7) {
+                                let _ = heap.mirror(index, handle, true);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        assert!((0..8192u32).all(|i| !heap.made(i)), "a slot of a record that is not a view ended made");
+        assert!(PASS_SPLIT[0].load(std::sync::atomic::Ordering::Relaxed) > 0, "the pass did not split");
+    }
 
     /// A range of dynamic slots is given back only to the heap that took it:
     /// the title can release a heap while a list still holds slots of it,

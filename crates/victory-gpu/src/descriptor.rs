@@ -574,8 +574,19 @@ pub(crate) fn sync_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     {
         use std::sync::atomic::Ordering::Relaxed;
-        let n = host::MIRRORED.each_ref().map(|a| a.swap(0, Relaxed) as f64 / frames);
-        let us = host::MIRROR_US.each_ref().map(|a| a.swap(0, Relaxed) as f64 / 1e3 / frames);
+        // Round 12: the times are nanoseconds now (whole microseconds read
+        // most records as 0: round 10's "6 ms" of the pass's records was
+        // that); counts per frame, times in ms per frame.
+        let n: [f64; 14] = std::array::from_fn(|i| {
+            let v = host::MIRRORED[i].swap(0, Relaxed) as f64 / frames;
+            if i >= 7 { v / 1e6 } else { v }
+        });
+        let us = host::MIRROR_US.each_ref().map(|a| a.swap(0, Relaxed) as f64 / 1e6 / frames);
+        let total: f64 = n[7..].iter().sum();
+        tracing::info!(
+            "the view-heap pass's records by part, ms per frame (nanosecond clocks): all records {total:.2}; inside them buffer notes and stale slots {:.2}, creating views (and null views) {:.2}, keeping {:.2}, the rest (lookups, the slot's bookkeeping, the kept-texture checks) {:.2}",
+            us[0], us[1], us[2], (total - us[0] - us[1] - us[2]).max(0.0)
+        );
         tracing::info!(
             "the view-heap pass's records made, per frame, by what making them did (count, ms): made already {:.0} {:.2}, \
              not a view of ours {:.0} {:.2}, the same view as made {:.0} {:.2}, the old view kept {:.0} {:.2}, \
