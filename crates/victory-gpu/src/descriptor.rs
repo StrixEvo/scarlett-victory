@@ -584,6 +584,18 @@ pub(crate) fn sync_line(frames: f64) {
             n[0], n[7], n[1], n[8], n[2], n[9], n[3], n[10], n[4], n[11], n[5], n[12], n[6], n[13], us[0], us[1], us[2]
         );
     }
+    // Round 10: records left for later that made nothing (`VICTORY_MIRROR_SKIP_NULL`).
+    {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let all = host::MIRROR_SKIPPED.load(std::sync::atomic::Ordering::Relaxed);
+        let since = all - LAST.swap(all, std::sync::atomic::Ordering::Relaxed);
+        if since > 0 {
+            tracing::info!(
+                "records left for later in a slot showing that kind of null already, nothing made (VICTORY_MIRROR_SKIP_NULL): {:.0} a frame",
+                since as f64 / frames
+            );
+        }
+    }
 }
 
 /// Whether [`sync_heaps`] hands a changed page's records to the host heap

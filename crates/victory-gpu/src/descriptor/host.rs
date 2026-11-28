@@ -85,6 +85,10 @@ pub(crate) struct HostHeap {
     /// the lock wherever `made` is, to 0 before a slot is made again and
     /// to its record only once the slot is made and kept.
     made_now: Vec<std::sync::atomic::AtomicU64>,
+    /// Round 10 (`VICTORY_MIRROR_SKIP_NULL`): per slot, the kind of null
+    /// view [`HostHeap::mirror_in`] last made in it ([`null_kind`]); 0: none
+    /// known (made otherwise since).
+    null_kinds: Vec<std::sync::atomic::AtomicU32>,
     /// A fingerprint of the record each slot held when the pass over
     /// records copied in as bytes last looked at it
     /// ([`HostHeap::mirror_copied`]; 0: never looked at). Made on first use.
@@ -1296,6 +1300,7 @@ impl HostHeap {
             sampler,
             made: Mutex::new(vec![0; count as usize]),
             made_now: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            null_kinds: (0..count).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
             kept: (0..KEPT_PIECES)
                 .map(|_| Mutex::new(vec![None; (count + extra).div_ceil(KEPT_PIECES) as usize]))
@@ -2473,6 +2478,10 @@ impl HostHeap {
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
+        // Round 10: not a null [`HostHeap::mirror_in`] knows the kind of.
+        if let Some(n) = self.null_kinds.get(index as usize) {
+            n.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
         if self.sampler {
             self.null_sampler(index);
         } else {
@@ -2911,7 +2920,17 @@ impl HostHeap {
     /// submitting thread waited for the pass (`super::sync_end`).
     pub(crate) fn mirror_batch(&self, due: &[(u32, u64)]) {
         let mut made = locked(&self.made, 4);
-        for &(index, handle) in due {
+        // Round 10 (`VICTORY_MIRROR_CHUNK=<n>`, off): the lock is given
+        // back every `n` records, so that the recording threads, which take
+        // it for every draw that reads a slot through a table, do not wait
+        // behind the whole batch (the lock: 87 ms of waiting a frame over
+        // all threads, run perf2).
+        let chunk = mirror_chunk();
+        for (k, &(index, handle)) in due.iter().enumerate() {
+            if chunk != 0 && k != 0 && k % chunk == 0 {
+                drop(made);
+                made = locked(&self.made, 4);
+            }
             if index >= self.count {
                 continue;
             }
@@ -3023,6 +3042,22 @@ impl HostHeap {
                 self.made_now[index as usize].store(made[index as usize], std::sync::atomic::Ordering::Release);
                 return Some(view);
             }
+            // Round 10 (`VICTORY_MIRROR_SKIP_NULL=1`, off): a view left for
+            // later in a slot that was left for later too and shows the
+            // same kind of null view already: nothing to create or keep
+            // (16,000 such records a frame of the pass, run perf2).
+            let kind = if later && mirror_skip_null() { null_kind(&view) } else { 0 };
+            if kind != 0
+                && made[index as usize] == 0
+                && self.null_kinds[index as usize].load(std::sync::atomic::Ordering::Relaxed) == kind
+                && self.shows_nothing(index)
+            {
+                MIRROR_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                mirror_how(MIRROR_LATER);
+                self.made_now[index as usize].store(0, std::sync::atomic::Ordering::Release);
+                return Some(view);
+            }
             made[index as usize] = if later { 0 } else { key };
             #[cfg(feature = "diagnostics")]
             mirror_how(if later { MIRROR_LATER } else { MIRROR_MADE });
@@ -3035,6 +3070,11 @@ impl HostHeap {
             };
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.cpu(index));
+            }
+            // Round 10: which null was made here, if one was.
+            if let Some(n) = self.null_kinds.get(index as usize) {
+                let k = if kept.is_none() && !self.sampler { null_kind(&view) } else { 0 };
+                n.store(k, std::sync::atomic::Ordering::Relaxed);
             }
             #[cfg(feature = "diagnostics")]
             let keeping = std::time::Instant::now();
@@ -4588,6 +4628,58 @@ fn keeps_showing(mode: u8, old: &View, new: &View) -> bool {
         }
         _ => false,
     }
+}
+
+/// Round 10: `VICTORY_MIRROR_SKIP_NULL=1` (off by default): see
+/// [`HostHeap::mirror_in`].
+fn mirror_skip_null() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MIRROR_SKIP_NULL").is_some_and(|v| v == "1"))
+}
+
+/// Round 10: `VICTORY_MIRROR_CHUNK=<records>` (off by default, 0): see
+/// [`HostHeap::mirror_batch`].
+fn mirror_chunk() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_MIRROR_CHUNK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// Round 10, since the start: records left for later whose slot showed
+/// the same kind of null view already, so nothing was made
+/// (`VICTORY_MIRROR_SKIP_NULL`).
+pub(crate) static MIRROR_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Round 10: a key for the kind of null view [`null_for`] makes for `view`
+/// (the view's variant and the words of it that choose the null), never 0;
+/// 0 for a view whose null is not to be taken as known (samplers, magenta
+/// in diagnostics).
+fn null_kind(view: &View) -> u32 {
+    #[cfg(feature = "diagnostics")]
+    if std::env::var_os("VICTORY_NULL_MAGENTA").is_some_and(|v| v == "1") {
+        return 0;
+    }
+    let words: [u32; 4] = match view {
+        View::Placed(u, r, d) => [1 + u32::from(*u), r[0], d[0], d[1]],
+        View::Shader(r, d) => [
+            3 + u32::from(crate::resource::buffer_bytes(*r as crate::object::This).is_some()),
+            d.map_or(0, |d| d[0]),
+            d.map_or(0, |d| d[1]),
+            0,
+        ],
+        View::Unordered(r, _, d) => [
+            5 + u32::from(crate::resource::buffer_bytes(*r as crate::object::This).is_some()),
+            d.map_or(0, |d| d[0]),
+            d.map_or(0, |d| d[1]),
+            0,
+        ],
+        View::Constant(..) => [7, 0, 0, 0],
+        _ => return 0,
+    };
+    let mut h = 0x811c_9dc5u32;
+    for w in words {
+        h = (h ^ w).wrapping_mul(0x0100_0193);
+    }
+    h | 1
 }
 
 /// Whether both are shader views of one texture the title placed in
