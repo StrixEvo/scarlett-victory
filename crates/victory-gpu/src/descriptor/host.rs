@@ -2961,35 +2961,27 @@ impl HostHeap {
             // one and uploads what it shows. Made null here, the texture
             // read as nothing for as long as it waited in the queue, every
             // time it got sharper.
-            if later
-                && keep_views()
-                && view_at(made[index as usize] as u32, (made[index as usize] >> 32) as u32)
-                    .is_some_and(|old| same_placed_texture(&old, &view))
-            {
+            // Round 8 (`VICTORY_KEEP_SHOWN=2`, off): also a view of another
+            // placed texture of the same dimension and view format (the
+            // title swaps a material's maps as it streams): made null here,
+            // the faces, posters and books of the cell went black together
+            // for seconds and came back (round 7, run r7on1). The slot
+            // shows the old texture until a draw or the texture pass makes
+            // the new one.
+            let old = view_at(made[index as usize] as u32, (made[index as usize] >> 32) as u32);
+            let same = old.as_ref().is_some_and(|old| same_placed_texture(old, &view));
+            let like = !same
+                && keep_shown().is_some_and(|m| m >= 2)
+                && old.as_ref().is_some_and(|old| keeps_showing(2, old, &view))
+                && !self.shows_nothing(index);
+            if later && keep_views() && (same || like) {
+                if like {
+                    KEPT_SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 mirror_how(MIRROR_KEPT);
                 // The slot goes on showing what it was made from.
-                self.made_now[index as usize].store(made[index as usize], std::sync::atomic::Ordering::Release);
-                return Some(view);
-            }
-            // Round 7 (`VICTORY_KEEP_SHOWN`, off): the title wrote a
-            // placed texture view the host has not uploaded yet into a slot
-            // that shows a texture: the slot goes on showing the old one
-            // until the texture pass uploads the new and makes the slot
-            // (the write queued it, due now). Made now, it showed nothing
-            // or zeros until then: the faces, posters and books of the
-            // cell went black for seconds and came back (round 7, run
-            // r7on1), every time the title streamed in another view.
-            if !for_draw
-                && !later
-                && let Some(mode) = keep_shown()
-                && !placed_ready(&view)
-                && view_at(made[index as usize] as u32, (made[index as usize] >> 32) as u32)
-                    .is_some_and(|old| keeps_showing(mode, &old, &view))
-                && !self.shows_nothing(index)
-            {
-                KEPT_SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.made_now[index as usize].store(made[index as usize], std::sync::atomic::Ordering::Release);
                 return Some(view);
             }
@@ -4531,16 +4523,15 @@ fn keep_views() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_VIEWS").is_none_or(|v| v != "0"))
 }
 
-/// Round 7: writes of a slot that kept showing its old texture
-/// (`VICTORY_KEEP_SHOWN`), since the start.
+/// Round 8: writes of a slot with a view of another texture that kept
+/// showing the old one (`VICTORY_KEEP_SHOWN=2`), since the start.
 pub(crate) static KEPT_SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Round 7: `VICTORY_KEEP_SHOWN` (off by default). `1`: a slot the title
-/// writes with a view of the placed texture it shows, whose new contents
-/// the host has not uploaded, keeps showing the old view until the texture
-/// pass makes the new one; `2`: also with a view of another placed texture
-/// of the same dimension and view format (a material's map swapped for
-/// another).
+/// Round 8: `VICTORY_KEEP_SHOWN=2` (off by default): a slot the title
+/// writes with a view of another placed texture of the same dimension and
+/// view format keeps showing the old one until the new is made, as a view
+/// of the same texture does already ([`keep_views`]). `1` is the same as
+/// off (that case is the default).
 fn keep_shown() -> Option<u8> {
     static MODE: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_KEEP_SHOWN").as_deref() {
@@ -4559,21 +4550,6 @@ fn keeps_showing(mode: u8, old: &View, new: &View) -> bool {
         }
         _ => false,
     }
-}
-
-/// Whether placed texture view `view` can be shown as it is: its host copy
-/// is made and a list uploaded its contents since they last changed. Any
-/// other view: true (nothing to wait for here).
-fn placed_ready(view: &View) -> bool {
-    let View::Placed(false, resource, desc) = view else {
-        return true;
-    };
-    if resource[0] == 1 {
-        return true;
-    }
-    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-    crate::resource::texture_at_made(address, resource)
-        .is_some_and(|t| crate::resource::has_host_copy(t) && crate::texture::uploaded_clean(t))
 }
 
 /// Whether both are shader views of one texture the title placed in

@@ -1527,16 +1527,6 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     })
 }
 
-/// Round 7 (`VICTORY_KEEP_SHOWN`): whether a list has uploaded title
-/// texture `resource`'s staging buffer and it was not made dirty since.
-pub(crate) fn uploaded_clean(resource: This) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    map.as_ref()
-        .and_then(|m| m.get(&(resource as usize)))
-        .is_some_and(|s| s.uploaded.load(Relaxed) && !s.dirty.load(Relaxed))
-}
-
 /// Whether a title texture has a staging buffer: a list recorded its
 /// upload, and the lists that sample it check it at submission.
 /// For the frame listing: whether a list has uploaded `resource`'s staging

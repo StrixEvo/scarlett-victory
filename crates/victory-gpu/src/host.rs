@@ -11316,7 +11316,7 @@ impl Meter {
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             tracing::info!(
-                "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made); {} writes of a view not uploaded yet that kept the old texture showing (VICTORY_KEEP_SHOWN)",
+                "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made); of them {} of a view of another texture, kept by VICTORY_KEEP_SHOWN=2",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed),
                 crate::descriptor::host::KEPT_SHOWN.load(Ordering::Relaxed)
             );
