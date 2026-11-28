@@ -737,8 +737,32 @@ const TABLED_READ: u32 = 1 << 31;
 /// Since the start: writes of texture views into slots that count as a
 /// table's (due later), and slots that left the queue because a draw read
 /// them through a table.
-pub(crate) static TABLED_WRITES: [std::sync::atomic::AtomicU64; 2] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub(crate) static TABLED_WRITES: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Round 7: `VICTORY_TABLED_NULL_STAYS=1` (off by default): a slot a draw
+/// reads through a table stays in the queue of textures picked by index
+/// while its host slot shows nothing ([`HostHeap::tabled_in`]).
+fn tabled_null_stays() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLED_NULL_STAYS").is_some_and(|v| v == "1"))
+}
+
+/// Round 7: `VICTORY_REQUEUE_READ=1` (off by default; needs
+/// `VICTORY_READ_FEEDBACK`): see [`HostHeap::texture_slots_card_read`].
+pub(crate) fn requeue_read() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_REQUEUE_READ").is_some_and(|v| v == "1") && victory_shader::emit::read_feedback()
+    })
+}
+
+/// Round 7, since the start: passes of [`HostHeap::texture_slots_card_read`]
+/// that looked; null slots the card read that they found; of them put in
+/// the queue from no queue; made due again while in it; left out as the
+/// card writes their memory.
+pub(crate) static CARD_READ_REQUEUE: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Whether slots draws read through tables leave the queue of textures
 /// picked by index; `VICTORY_TABLED_TEXTURES=1` keeps them in it as
@@ -787,6 +811,10 @@ pub(crate) struct TextureQueue {
     /// they need ([`TextureQueue::hold`]), each with the write it was
     /// held as.
     held: std::collections::BTreeMap<u32, u64>,
+    /// Round 7 (`VICTORY_REQUEUE_READ=1`): slots the card read while their
+    /// host slot showed nothing, served before all others when due
+    /// ([`TextureQueue::requeue_first`]).
+    first: std::collections::BTreeSet<u32>,
 }
 
 impl TextureQueue {
@@ -805,6 +833,7 @@ impl TextureQueue {
 
     fn remove(&mut self, index: u32) {
         self.slots.remove(&index);
+        self.first.remove(&index);
     }
 
     /// Up to `max` slots due at `frame`, each with its write number, in
@@ -820,7 +849,13 @@ impl TextureQueue {
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
         let mut again: Vec<(u64, u32, u64)> = Vec::new();
         let mut fresh: Vec<(u64, u32, u64)> = Vec::new();
+        // Round 7: the ones the card read empty, before all others.
+        let mut order: Vec<(u32, u64)> = Vec::new();
         for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
+            if !self.first.is_empty() && self.first.contains(&index) {
+                order.push((index, w.write));
+                continue;
+            }
             let class = if w.looks > 0 || w.mapped > 0 { &mut again } else { &mut fresh };
             class.push((w.written, index, w.write));
         }
@@ -828,7 +863,7 @@ impl TextureQueue {
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
         again.sort_unstable_by(newest_first);
         fresh.sort_unstable_by(newest_first);
-        let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write)| (index, write)).collect();
+        order.extend(again.iter().map(|&(_, index, write)| (index, write)));
         let (mut new, mut old) = (0, fresh.len());
         while new < old && order.len() < max {
             order.push((fresh[new].1, fresh[new].2));
@@ -851,6 +886,7 @@ impl TextureQueue {
     fn done(&mut self, index: u32, write: u64) {
         if self.same(index, write).is_some() {
             self.slots.remove(&index);
+            self.first.remove(&index);
         }
     }
 
@@ -940,6 +976,28 @@ impl TextureQueue {
                 self.written(index, frame, frame, false);
             }
         }
+    }
+
+    /// Round 7 (`VICTORY_REQUEUE_READ=1`): slots `indices` the card read
+    /// while their host slot showed nothing are due now and served before
+    /// all others: put in the queue as written in `frame` if they are in
+    /// none (or wait in it for another look after a whole upload, which
+    /// would find their memory unchanged and leave them), made due now if
+    /// they wait in it for later. Returns how many were in no queue.
+    fn requeue_first(&mut self, indices: &[u32], frame: u64) -> usize {
+        let mut fresh = 0;
+        for &index in indices {
+            match self.slots.get_mut(&index) {
+                Some(w) if w.checked.2 == 0 => w.due = w.due.min(frame),
+                _ => {
+                    self.written(index, frame, frame, false);
+                    fresh += 1;
+                }
+            }
+            self.held.remove(&index);
+            self.first.insert(index);
+        }
+        fresh
     }
 
     /// What [`TextureQueue::recheck`] noted of slot `index`, if it is
@@ -1447,6 +1505,74 @@ impl HostHeap {
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
         let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame))
+    }
+
+    /// Whether host slot `index` shows no resource (round 7).
+    fn shows_nothing(&self, index: u32) -> bool {
+        let kept = self.kept[(index % KEPT_PIECES) as usize].lock().unwrap_or_else(|e| e.into_inner());
+        kept.get((index / KEPT_PIECES) as usize).is_none_or(Option::is_none)
+    }
+
+    /// Round 7 (`VICTORY_REQUEUE_READ=1`, off by default; needs
+    /// `VICTORY_READ_FEEDBACK`): every 5 frames, the title slots the card
+    /// read in the last 3 frames (`crate::readfb`) whose host slot shows
+    /// nothing are due now and served first
+    /// ([`TextureQueue::requeue_first`]), in a queue or not. Left out: a
+    /// slot whose view is not of a texture the title fills (a texture
+    /// object the host renders to or writes), or of memory a texture the
+    /// host writes overlaps (`crate::resource::card_target_overlaps`): the
+    /// card writes what is read there, and an upload from title memory
+    /// would show what the processor left, not the picture. `title_start`:
+    /// the title heap's first slot. Returns how many were put in.
+    pub(crate) fn texture_slots_card_read(&self, title_start: u64, frame: u64) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        static LAST: Mutex<Option<std::collections::HashMap<u64, u64>>> = Mutex::new(None);
+        if self.sampler || !requeue_read() {
+            return 0;
+        }
+        {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let last = last.get_or_insert_with(Default::default).entry(self.id).or_insert(0);
+            if frame < *last + 5 {
+                return 0;
+            }
+            *last = frame;
+        }
+        let read = crate::readfb::read_lately(self.count, 3);
+        CARD_READ_REQUEUE[0].fetch_add(1, Relaxed);
+        let mut wanted = Vec::new();
+        let mut card = 0u64;
+        for index in read {
+            if !self.shows_nothing(index) {
+                continue;
+            }
+            let written_by_card = match crate::descriptor::view(title_start + u64::from(index) * 32) {
+                Some(View::Placed(false, r, d)) if r[0] != 1 => {
+                    let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+                    crate::resource::card_target_overlaps(address, crate::resource::placed_bytes(&r).unwrap_or(0))
+                }
+                Some(View::Shader(r, _)) if crate::resource::buffer_bytes(r as crate::object::This).is_none() => {
+                    !crate::resource::title_fills(r as crate::object::This)
+                }
+                // Buffers, constants, samplers, unordered views, nothing:
+                // not the texture queue's.
+                _ => continue,
+            };
+            if written_by_card {
+                card += 1;
+            } else {
+                wanted.push(index);
+            }
+        }
+        CARD_READ_REQUEUE[1].fetch_add(wanted.len() as u64 + card, Relaxed);
+        CARD_READ_REQUEUE[4].fetch_add(card, Relaxed);
+        if wanted.is_empty() {
+            return 0;
+        }
+        let fresh = self.textures.lock().unwrap_or_else(|e| e.into_inner()).requeue_first(&wanted, frame);
+        CARD_READ_REQUEUE[2].fetch_add(fresh as u64, Relaxed);
+        CARD_READ_REQUEUE[3].fetch_add((wanted.len() - fresh) as u64, Relaxed);
+        wanted.len()
     }
 
     /// See [`TextureQueue::requeue`].
@@ -2141,11 +2267,19 @@ impl HostHeap {
         // Once per slot and frame: tables are read by every draw.
         if old != now | TABLED_READ {
             stamp.store(now | TABLED_READ, Relaxed);
-            if tabled_out() {
+            // Round 7 (`VICTORY_TABLED_NULL_STAYS=1`): a slot whose host
+            // slot shows nothing stays in the queue: the draw read it
+            // through its table, but the slot was made null before (a
+            // record made once is not made again: `HostHeap::mirror`), so
+            // nothing would bring it up to date.
+            if tabled_out() && !(tabled_null_stays() && self.shows_nothing(index)) {
                 let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
                 if textures.slots.remove(&index).is_some() {
+                    textures.first.remove(&index);
                     TABLED_WRITES[1].fetch_add(1, Relaxed);
                 }
+            } else if tabled_out() {
+                TABLED_WRITES[2].fetch_add(1, Relaxed);
             }
         }
     }
@@ -2908,6 +3042,32 @@ impl HostHeap {
         }
     }
 
+    /// Round 7 (diagnostics), for a slot line: the frames since the card
+    /// last read slot `index` (`VICTORY_READ_FEEDBACK`; "-" without it,
+    /// "never"), and since a draw last read it through a table or the
+    /// title last wrote it as a table's ([`HostHeap::tabled_in`]; such a
+    /// slot leaves the queue of textures picked by index).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn slot_stamps_text(&self, index: u32, frame: u64) -> String {
+        let card = match crate::readfb::stamp(index) {
+            None => "-".to_string(),
+            Some((_, 0)) => "never".to_string(),
+            Some((now, s)) => now.saturating_sub(s).to_string(),
+        };
+        let stamp = self.tabled_stamp(index);
+        let tabled = if stamp == 0 {
+            "never".to_string()
+        } else {
+            let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+            format!(
+                "{}{}",
+                now.wrapping_sub(stamp & !TABLED_READ),
+                if stamp & TABLED_READ != 0 { "/read" } else { "/written" }
+            )
+        };
+        format!("card_read_ago={card} tabled_ago={tabled}")
+    }
+
     /// For the log, at most every five seconds (diagnostics): the title
     /// slots that hold a placed texture view shaders may pick by index (not
     /// a table's lately), by what their host slot shows now. A count each:
@@ -3021,6 +3181,14 @@ impl HostHeap {
             let kind = match &view {
                 None => "no view in the title slot",
                 Some(crate::descriptor::View::Placed(false, ..)) if held_set.contains(&index) => "placed texture, held for room",
+                Some(crate::descriptor::View::Placed(false, r, d))
+                    if crate::resource::card_target_overlaps(
+                        u64::from(d[10]) | u64::from(d[11]) << 32,
+                        crate::resource::placed_bytes(r).unwrap_or(0),
+                    ) =>
+                {
+                    "placed texture over memory the card writes"
+                }
                 Some(crate::descriptor::View::Placed(false, ..)) => "placed texture, not held",
                 Some(crate::descriptor::View::Placed(true, ..)) => "placed unordered",
                 Some(crate::descriptor::View::Shader(r, _)) => {
@@ -3037,10 +3205,24 @@ impl HostHeap {
                 Some(_) => "sampler",
             };
             *kinds.entry(kind).or_insert(0) += 1;
-            if samples.len() < 6 && kind != "placed texture, held for room" {
+            if samples.len() < 10 && kind != "placed texture, held for room" {
                 let text: String = format!("{view:?}").chars().take(110).collect();
-                samples.push(format!("[{index} {kind}: {text}; {}]", self.texture_slot_state(index, u64::from(frame))));
+                samples.push(format!(
+                    "[{index} {kind}: {text}; {}; {}]",
+                    self.texture_slot_state(index, u64::from(frame)),
+                    self.slot_stamps_text(index, crate::frame::current())
+                ));
             }
+        }
+        // Round 7: what the two switches did since the start.
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let r: Vec<u64> = CARD_READ_REQUEUE.iter().map(|c| c.load(Relaxed)).collect();
+            tracing::info!(
+                "READ FEEDBACK requeue (VICTORY_REQUEUE_READ): passes {} null read found {} put in from no queue {} made due in queue {} left out as card-written {}; tabled reads kept in the queue as null (VICTORY_TABLED_NULL_STAYS) {}",
+                r[0], r[1], r[2], r[3], r[4],
+                TABLED_WRITES[2].load(Relaxed)
+            );
         }
         if !null_slots.is_empty() {
             tracing::info!(

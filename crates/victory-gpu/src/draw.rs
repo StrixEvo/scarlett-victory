@@ -2940,6 +2940,9 @@ impl State {
             // (`VICTORY_REASK_BLANK=1`; off by default; diagnostics builds).
             #[cfg(feature = "diagnostics")]
             host.texture_slots_blank(frame);
+            // Round 7: slots the card read while they showed nothing are
+            // due now and go first (`VICTORY_REQUEUE_READ=1`, off).
+            host.texture_slots_card_read(heap.start, frame);
         }
         let due = match &sources {
             // The bake draw's own, due or not, held or not.
@@ -3817,8 +3820,10 @@ impl State {
             Some(h) => h.texture_slot_state(index, crate::frame::current()),
             None => "no host heap".into(),
         };
+        // Round 7: when the card and a table last read the slot.
+        let stamps = heap.host().map_or_else(String::new, |h| h.slot_stamps_text(index, crate::frame::current()));
         format!(
-            "\n    ~slot from={from}+{at:#x} slot={index} title=[{}] host=[{host}] queue=[{queue}]",
+            "\n    ~slot from={from}+{at:#x} slot={index} title=[{}] host=[{host}] queue=[{queue}] {stamps}",
             view_state(title.as_ref())
         )
     }
@@ -5496,9 +5501,16 @@ fn view_state(view: Option<&View>) -> String {
                     memory_state(address, crate::resource::placed_bytes(r).unwrap_or(0))
                 ),
             };
+            // Round 7: title textures the host writes in the same memory.
+            let made = crate::resource::texture_at_made(address, r);
+            let targets =
+                crate::resource::card_targets_over(address, crate::resource::placed_bytes(r).unwrap_or(0), made);
             // (Last, so that readers of the older lines still find
             // theirs: the level the view starts at, and how many it shows.)
-            format!("placed texture view_format={} {state} view_levels={}+{}", d[0], d[4], d[5] as i32)
+            format!(
+                "placed texture view_format={} {state} view_levels={}+{} card_targets=[{targets}]",
+                d[0], d[4], d[5] as i32
+            )
         }
         Some(View::Shader(r, d)) if crate::resource::texture_memory(*r as This).is_some() => {
             format!(

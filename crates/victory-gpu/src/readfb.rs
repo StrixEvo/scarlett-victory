@@ -80,3 +80,35 @@ pub(crate) fn stamps(count: u32) -> Option<(u32, Vec<u32>)> {
     }
     Some((now, out))
 }
+
+/// The frame shaders note now and the frame slot `index` was last read in
+/// (0: never), one slot (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stamp(index: u32) -> Option<(u32, u32)> {
+    let b = buffer()?;
+    if index >= READ_SLOTS - 2 {
+        return None;
+    }
+    // SAFETY: inside the mapping (dword 0 and dword 1 + index).
+    unsafe { Some((b.data.read_volatile(), b.data.add(1 + index as usize).read_volatile())) }
+}
+
+/// The slots of `0..count` the card read in the last `within` frames
+/// (round 7, `VICTORY_REQUEUE_READ`).
+pub(crate) fn read_lately(count: u32, within: u32) -> Vec<u32> {
+    let Some(b) = buffer() else {
+        return Vec::new();
+    };
+    let n = count.min(READ_SLOTS - 2);
+    // SAFETY: dword 0 of the mapping.
+    let now = unsafe { b.data.read_volatile() };
+    let mut out = Vec::new();
+    for i in 0..n {
+        // SAFETY: inside the mapping (dword 1 + i).
+        let s = unsafe { b.data.add(1 + i as usize).read_volatile() };
+        if s != 0 && now.saturating_sub(s) < within {
+            out.push(i);
+        }
+    }
+    out
+}

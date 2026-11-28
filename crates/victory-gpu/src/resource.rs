@@ -1305,6 +1305,80 @@ pub(crate) fn alias_of(this: This) -> Option<Held> {
     Some(Held(other))
 }
 
+/// Round 7: whether a title texture the host renders to or writes
+/// ([`TARGETS_AT`]) overlaps `[address, address + len)` of title memory.
+#[cfg(windows)]
+pub(crate) fn card_target_overlaps(address: u64, len: u64) -> bool {
+    if address == 0 || len == 0 {
+        return false;
+    }
+    let end = address + len;
+    let near: Vec<usize> = {
+        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        targets.range(..end).rev().take(16).map(|(_, &t)| t).collect()
+    };
+    near.into_iter().any(|t| {
+        hold(t as This).is_some_and(|h| {
+            let o = resource(h.get());
+            o.data() as u64 + footprint(&o.desc).map_or(0, |f| f.size) > address
+        })
+    })
+}
+
+/// Round 7 (diagnostics): the title textures the host renders to or
+/// writes ([`TARGETS_AT`]) whose memory overlaps `[address, address +
+/// len)`, at most four, in a few words each: the byte offset of `address`
+/// in it (negative: the target starts inside the range), size, format,
+/// levels, layers, flags, whether a list wrote its host copy, and whether
+/// [`alias_of`] would show it for `view` (the placed texture read there,
+/// if made). Empty if none: what a shader reads there is filled from
+/// title memory alone.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn card_targets_over(address: u64, len: u64, view: Option<This>) -> String {
+    use std::fmt::Write;
+    if address == 0 || len == 0 {
+        return String::new();
+    }
+    let end = address + len;
+    let near: Vec<(u64, usize)> = {
+        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        targets.range(..end).rev().take(64).map(|(&a, &t)| (a, t)).collect()
+    };
+    let aliased = view.and_then(alias_of).map(|h| h.get() as usize);
+    let mut text = String::new();
+    let mut n = 0;
+    for (at, t) in near {
+        let Some(textures_held) = hold(t as This) else {
+            continue;
+        };
+        let o = resource(textures_held.get());
+        let size = footprint(&o.desc).map_or(0, |f| f.size);
+        if at + size <= address {
+            continue;
+        }
+        n += 1;
+        if n > 4 {
+            break;
+        }
+        let _ = write!(
+            text,
+            "{}[at {:+} {}x{}x{} f{} levels={} flags={:#x} bytes={} host_written={} alias_shown={}]",
+            if text.is_empty() { "" } else { " " },
+            address as i64 - at as i64,
+            o.desc.width,
+            o.desc.height,
+            o.desc.depth_or_array_size,
+            o.desc.format,
+            o.desc.mip_levels,
+            o.desc.flags,
+            size,
+            crate::texture::host_wrote(t),
+            aliased == Some(t)
+        );
+    }
+    text
+}
+
 /// Whether host copies are made on first use. On by default;
 /// `VICTORY_LAZY_TEXTURES=0` makes each when the title creates its texture,
 /// as before.
