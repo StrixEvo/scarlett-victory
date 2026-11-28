@@ -80,7 +80,7 @@ pub(crate) struct HostHeap {
     dynamic: u32,
     sampler: bool,
     /// The record (view index and generation) each slot was last made from.
-    made: Mutex<Vec<u64>>,
+    made: MadeSlots,
     /// The same, readable without the lock ([`heap_locks`]): written under
     /// the lock wherever `made` is, to 0 before a slot is made again and
     /// to its record only once the slot is made and kept.
@@ -1306,7 +1306,7 @@ impl HostHeap {
             count,
             dynamic: extra,
             sampler,
-            made: Mutex::new(vec![0; count as usize]),
+            made: MadeSlots::new(count),
             made_now: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             null_kinds: (0..count).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
@@ -1814,8 +1814,8 @@ impl HostHeap {
         // texture is held by no slot, may have been let go, and would be
         // made anew here, with the card full. `made` first, then `kept`,
         // as `mirror` takes them.
-        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        made.get(index as usize).is_some_and(|&made| made != 0 && made == key)
+        let made = self.made.view();
+        made.get(index as usize).is_some_and(|made| made != 0 && made == key)
             && self.kept[(index % KEPT_PIECES) as usize]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1917,8 +1917,8 @@ impl HostHeap {
             placed.by_slot.iter().map(|(&slot, &start)| (slot, start)).collect()
         };
         let keys: Vec<u64> = {
-            let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-            slots.iter().map(|&(slot, _)| made.get(slot as usize).copied().unwrap_or(0)).collect()
+            let made = self.made.view();
+            slots.iter().map(|&(slot, _)| made.get(slot as usize).unwrap_or(0)).collect()
         };
         let queued: Vec<bool> = {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
@@ -2029,10 +2029,20 @@ impl HostHeap {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
         };
-        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        // (One piece of the slots' lock at a time with
+        // `VICTORY_MADE_PIECES`: the slot's own, held while it is made.)
+        let one = self.made.one();
         let mut remade = 0;
         for slot in slots {
-            let Some(&key) = made.get(slot as usize) else {
+            let own;
+            let made = match &one {
+                Some(made) => made,
+                None => {
+                    own = self.made.lock(slot, false);
+                    &own
+                }
+            };
+            let Some(key) = made.get(slot as usize) else {
                 continue;
             };
             if key == 0 {
@@ -2126,7 +2136,7 @@ impl HostHeap {
         // The slots whose host slot does not show what the title's says.
         let mut unmade = Vec::new();
         {
-            let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            let made = self.made.view();
             // The memory is the title's, and a heap may be larger than what
             // of it is there: asked once per page.
             let mut page = (u64::MAX, false);
@@ -2146,7 +2156,7 @@ impl HostHeap {
                     continue;
                 }
                 let key = u64::from(generation) << 32 | u64::from(i);
-                let shown = made.get(index as usize).copied().unwrap_or(0);
+                let shown = made.get(index as usize).unwrap_or(0);
                 if shown == key {
                     counts[0] += 1;
                     counts[1] += 1;
@@ -2268,8 +2278,8 @@ impl HostHeap {
     /// the host copy can be let go (`crate::resource::let_go_idle`; a slot
     /// keeps what it views). True if the slot was made.
     pub(crate) fn texture_slot_gone(&self, index: u32) -> bool {
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if made.get(index as usize).is_none_or(|&key| key == 0) {
+        let mut made = self.made.lock(index, false);
+        if made.get(index as usize).is_none_or(|key| key == 0) {
             return false;
         }
         self.unmake(&mut made, index);
@@ -2279,7 +2289,13 @@ impl HostHeap {
 
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held.
-    fn unmake(&self, made: &mut [u64], index: u32) {
+    fn unmake(&self, made: &mut MadeGuard<'_>, index: u32) {
+        // Another piece's slot (`VICTORY_MADE_PIECES`): unmade by the caller
+        // once it has let go of this one ([`HostHeap::made_done`]).
+        if !made.owns(index) {
+            made.deferred.push(index);
+            return;
+        }
         let Some(key) = made.get_mut(index as usize).map(std::mem::take) else {
             return;
         };
@@ -2969,8 +2985,23 @@ impl HostHeap {
             mirror_how(MIRROR_FAST);
             return Some(view);
         }
-        let mut made = locked(&self.made, 4);
-        self.mirror_in(&mut made, index, handle, for_draw, [tag, i, generation])
+        let mut made = self.made.lock(index, true);
+        let view = self.mirror_in(&mut made, index, handle, for_draw, [tag, i, generation]);
+        self.made_done(made);
+        view
+    }
+
+    /// Round 11: lets go of a piece of the slots' lock, then unmakes the
+    /// slots of other pieces that `mirror_in` found stale under it, each
+    /// under its own piece (never two pieces held at once).
+    fn made_done(&self, mut made: MadeGuard<'_>) {
+        let deferred = std::mem::take(&mut made.deferred);
+        drop(made);
+        for index in deferred {
+            let mut other = self.made.lock(index, true);
+            self.unmake(&mut other, index);
+            debug_assert!(other.deferred.is_empty());
+        }
     }
 
     /// [`HostHeap::mirror`] of slots whose records the heap pass found
@@ -2982,7 +3013,23 @@ impl HostHeap {
     /// time in the world profile here (RX 6700 XT, prison cell), and the
     /// submitting thread waited for the pass (`super::sync_end`).
     pub(crate) fn mirror_batch(&self, due: &[(u32, u64)]) {
-        let mut made = locked(&self.made, 4);
+        // Round 11 (`VICTORY_MADE_PIECES`): each record under its own
+        // slot's piece.
+        if self.made.pieces() > 1 {
+            for &(index, handle) in due {
+                if index < self.count {
+                    #[cfg(feature = "diagnostics")]
+                    MIRROR_HOW.with(|how| how.set(MIRROR_UNSET));
+                    #[cfg(feature = "diagnostics")]
+                    let one = std::time::Instant::now();
+                    let _ = self.mirror(index, handle, false);
+                    #[cfg(feature = "diagnostics")]
+                    mirror_counted(one.elapsed().as_micros() as u64);
+                }
+            }
+            return;
+        }
+        let mut made = self.made.lock(0, true);
         // Round 10 (`VICTORY_MIRROR_CHUNK=<n>`, off): the lock is given
         // back every `n` records, so that the recording threads, which take
         // it for every draw that reads a slot through a table, do not wait
@@ -2992,7 +3039,7 @@ impl HostHeap {
         for (k, &(index, handle)) in due.iter().enumerate() {
             if chunk != 0 && k != 0 && k % chunk == 0 {
                 drop(made);
-                made = locked(&self.made, 4);
+                made = self.made.lock(0, true);
             }
             if index >= self.count {
                 continue;
@@ -3021,7 +3068,7 @@ impl HostHeap {
 
     /// [`HostHeap::mirror`] with the slots' lock held by the caller; `record`
     /// is the first three words of the title's record.
-    fn mirror_in(&self, made: &mut Vec<u64>, index: u32, handle: u64, for_draw: bool, record: [u32; 3]) -> Option<View> {
+    fn mirror_in(&self, made: &mut MadeGuard<'_>, index: u32, handle: u64, for_draw: bool, record: [u32; 3]) -> Option<View> {
         let [tag, i, generation] = record;
         let key = u64::from(generation) << 32 | u64::from(i);
         #[cfg(feature = "diagnostics")]
@@ -3167,11 +3214,7 @@ impl HostHeap {
     /// Whether slot `index` is backed by a made host descriptor (tests).
     #[cfg(test)]
     pub(crate) fn made(&self, index: u32) -> bool {
-        self.made
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(index as usize)
-            .is_some_and(|&key| key != 0)
+        self.made.view().get(index as usize).is_some_and(|key| key != 0)
     }
 
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
@@ -3421,8 +3464,8 @@ impl HostHeap {
         };
         // The keys, then the queue, each under its own lock alone.
         let keys: Vec<u64> = {
-            let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-            slots.iter().map(|&(slot, _)| made.get(slot as usize).copied().unwrap_or(0)).collect()
+            let made = self.made.view();
+            slots.iter().map(|&(slot, _)| made.get(slot as usize).unwrap_or(0)).collect()
         };
         // 0 not queued, 1 held, 2 waiting for memory, 3 other.
         let queued: Vec<u8> = {
@@ -3523,7 +3566,7 @@ impl HostHeap {
     /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
-        let key = *self.made.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize)?;
+        let key = self.made.view().get(index as usize)?;
         if key == 0 {
             return Some("null".into());
         }
@@ -4669,6 +4712,194 @@ pub(crate) static KEPT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 fn keep_views() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_VIEWS").is_none_or(|v| v != "0"))
+}
+
+/// Round 11: the key each slot was last made from (0: null, or never),
+/// behind one lock, or with `VICTORY_MADE_PIECES=<n>` (off by default: 1)
+/// behind `n` locks, slot `i` in piece `i % n` at `i / n`. A thread holds
+/// one piece at a time ([`HostHeap::made_done`]). The one lock was taken
+/// 48,000 times a frame by the recording threads' draws and the heap pass,
+/// with 87-111 ms of waiting a frame over all threads (round 10).
+pub(crate) struct MadeSlots {
+    pieces: Vec<Mutex<Vec<u64>>>,
+}
+
+/// Round 11: `VICTORY_MADE_PIECES=<n>`, 1 (one lock) if not given.
+fn made_pieces() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_MADE_PIECES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1u32)
+            .clamp(1, 1024)
+    })
+}
+
+impl MadeSlots {
+    fn new(count: u32) -> MadeSlots {
+        MadeSlots::with_pieces(count, made_pieces())
+    }
+
+    fn with_pieces(count: u32, n: u32) -> MadeSlots {
+        let n = n.max(1);
+        MadeSlots {
+            pieces: (0..n).map(|p| Mutex::new(vec![0; count.saturating_sub(p).div_ceil(n) as usize])).collect(),
+        }
+    }
+
+    fn pieces(&self) -> u32 {
+        self.pieces.len() as u32
+    }
+
+    /// The piece holding slot `index`, locked (`counted`: its waits go to
+    /// the diagnostics' count of the slots' lock, as `mirror`'s did).
+    fn lock(&self, index: u32, counted: bool) -> MadeGuard<'_> {
+        let n = self.pieces();
+        let piece = index % n;
+        let lock = &self.pieces[piece as usize];
+        let guard = if counted { locked(lock, 4) } else { lock.lock().unwrap_or_else(|e| e.into_inner()) };
+        MadeGuard { guard, n, piece, deferred: Vec::new() }
+    }
+
+    /// With one piece, the whole of it locked; with more, `None`.
+    fn one(&self) -> Option<MadeGuard<'_>> {
+        (self.pieces() == 1).then(|| self.lock(0, false))
+    }
+
+    /// For reading many slots: one lock held with one piece, each slot's
+    /// piece taken in turn with more.
+    fn view(&self) -> MadeView<'_> {
+        MadeView { one: self.one(), all: self }
+    }
+}
+
+/// Round 11: a locked piece of [`MadeSlots`], indexed by slot.
+pub(crate) struct MadeGuard<'a> {
+    guard: std::sync::MutexGuard<'a, Vec<u64>>,
+    n: u32,
+    piece: u32,
+    /// Slots of other pieces to unmake once this one is let go.
+    deferred: Vec<u32>,
+}
+
+impl MadeGuard<'_> {
+    fn owns(&self, index: u32) -> bool {
+        index % self.n == self.piece
+    }
+
+    fn get(&self, index: usize) -> Option<u64> {
+        if !self.owns(index as u32) {
+            return None;
+        }
+        self.guard.get(index / self.n as usize).copied()
+    }
+
+    fn get_mut(&mut self, index: usize) -> Option<&mut u64> {
+        if !self.owns(index as u32) {
+            return None;
+        }
+        self.guard.get_mut(index / self.n as usize)
+    }
+}
+
+impl std::ops::Index<usize> for MadeGuard<'_> {
+    type Output = u64;
+    fn index(&self, index: usize) -> &u64 {
+        assert!(self.owns(index as u32), "slot {index} read under another piece of the slots' lock");
+        &self.guard[index / self.n as usize]
+    }
+}
+
+impl std::ops::IndexMut<usize> for MadeGuard<'_> {
+    fn index_mut(&mut self, index: usize) -> &mut u64 {
+        assert!(self.owns(index as u32), "slot {index} written under another piece of the slots' lock");
+        &mut self.guard[index / self.n as usize]
+    }
+}
+
+/// Round 11: [`MadeSlots::view`].
+struct MadeView<'a> {
+    one: Option<MadeGuard<'a>>,
+    all: &'a MadeSlots,
+}
+
+impl MadeView<'_> {
+    fn get(&self, index: usize) -> Option<u64> {
+        match &self.one {
+            Some(made) => made.get(index),
+            None => self.all.lock(index as u32, false).get(index),
+        }
+    }
+}
+
+#[cfg(test)]
+mod made_pieces_tests {
+    use super::MadeSlots;
+
+    /// Every slot lands in exactly one piece, at one place, and a guard
+    /// reads and writes only its own piece's slots.
+    #[test]
+    fn each_slot_has_one_piece() {
+        for n in [1, 2, 7, 64] {
+            let made = MadeSlots::with_pieces(1000, n);
+            for index in 0..1000u32 {
+                let mut g = made.lock(index, false);
+                assert!(g.owns(index));
+                assert_eq!(g.get(index as usize), Some(0));
+                g[index as usize] = u64::from(index) + 1;
+                if n > 1 {
+                    assert!(!g.owns(index + 1));
+                    assert_eq!(g.get(index as usize + 1), None);
+                }
+            }
+            let view = made.view();
+            for index in 0..1000u32 {
+                assert_eq!(view.get(index as usize), Some(u64::from(index) + 1), "n {n} slot {index}");
+            }
+            assert_eq!(view.get(1000), None);
+        }
+    }
+
+    /// Several threads making and unmaking slots at once, each holding one
+    /// piece at a time and handing other pieces' slots over as `made_done`
+    /// does: every slot ends with the last value its owner wrote, and no
+    /// thread waits for another while holding a piece.
+    #[test]
+    fn threads_make_and_unmake_at_once() {
+        let made = std::sync::Arc::new(MadeSlots::with_pieces(4096, 64));
+        let threads: Vec<_> = (0..8u64)
+            .map(|t| {
+                let made = made.clone();
+                std::thread::spawn(move || {
+                    for round in 0..200u64 {
+                        for k in 0..64u32 {
+                            let index = (t as u32 * 512 + k * 7 + round as u32) % 4096;
+                            let mut g = made.lock(index, false);
+                            g[index as usize] = (t << 32) | round;
+                            // A stale slot of another piece: deferred.
+                            let other = (index + 1) % 4096;
+                            if !g.owns(other) {
+                                g.deferred.push(other);
+                            }
+                            let deferred = std::mem::take(&mut g.deferred);
+                            drop(g);
+                            for o in deferred {
+                                let mut h = made.lock(o, false);
+                                assert!(h.owns(o));
+                                h[o as usize] = 0;
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let view = made.view();
+        assert!((0..4096).all(|i| view.get(i).is_some()));
+    }
 }
 
 /// Round 11: keeps of another texture's view turned down because that
