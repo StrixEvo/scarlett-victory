@@ -4959,7 +4959,7 @@ pub(crate) static KEPT_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// showing the old one (`VICTORY_KEEP_SHOWN=2`), since the start.
 pub(crate) static KEPT_SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Round 8: `VICTORY_KEEP_SHOWN=2` (off by default): a slot the title
+/// Round 8: `VICTORY_KEEP_SHOWN=2` (the default since round 11): a slot the title
 /// writes with a view of another placed texture of the same dimension and
 /// view format keeps showing the old one until the new is made, as a view
 /// of the same texture does already ([`keep_views`]). `1` is the same as
@@ -4969,12 +4969,16 @@ pub(crate) fn keep_shown_on() -> bool {
     keep_shown().is_some_and(|m| m >= 2)
 }
 
+/// On by default (`2`) since round 11 (2026-11-28): with the old
+/// texture's host copy held while a slot shows it, two 25-minute runs
+/// (longA, longB) lost no device, and the faces of the diner and the cell
+/// are textured. `VICTORY_KEEP_SHOWN=0` turns it off.
 fn keep_shown() -> Option<u8> {
     static MODE: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_KEEP_SHOWN").as_deref() {
+        Ok("0") | Ok("off") => None,
         Ok("1") => Some(1),
-        Ok("2") => Some(2),
-        _ => None,
+        _ => Some(2),
     })
 }
 

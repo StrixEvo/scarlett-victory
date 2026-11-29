@@ -792,7 +792,7 @@ struct Guards {
 }
 
 /// Whether a block once guarded stays known as view memory while its
-/// guard is open (`VICTORY_VIEW_KNOWN=1`; off by default).
+/// guard is open (`VICTORY_VIEW_KNOWN`, on by default since round 12; `0` off).
 ///
 /// A range whose first block the title wrote since the last check has
 /// that block neither read-only nor noted absent, so nothing says it is a
@@ -810,10 +810,13 @@ struct Guards {
 fn view_known() -> bool {
     /// 0 off, 1 on, 2 in turn.
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    // On by default since round 12 (2026-11-29: with the two below,
+    // `VirtualQuery` 7-9 ms a frame of the submitting thread to 0.3 ms,
+    // runs told1/told2; no wrong pictures). `VICTORY_VIEW_KNOWN=0`: off.
     match *MODE.get_or_init(|| match std::env::var("VICTORY_VIEW_KNOWN").as_deref() {
-        Ok("1") => 1,
+        Ok("0") => 0,
         Ok("alt") => 2,
-        _ => 0,
+        _ => 1,
     }) {
         0 => false,
         1 => true,
@@ -1323,13 +1326,23 @@ pub(crate) fn unchanged_known(start: usize, end: usize, base: usize, copied: &[u
     g.protected.range(first..last).count() == blocks && g.clean.range(first..last).count() == blocks
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's own choice for [`absent_once`] on this thread (`None`: the
+    /// switch as for a run): tests of the guards as they behave with the
+    /// notes off, whatever the default.
+    static ABSENT_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `VICTORY_ABSENT_ONCE`: 0 off, 1 on, 2 in turn ([`absent_once`]).
 fn absent_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    // On by default since round 12 (see [`view_known`]).
+    // `VICTORY_ABSENT_ONCE=0`: off.
     *MODE.get_or_init(|| match std::env::var("VICTORY_ABSENT_ONCE").as_deref() {
-        Ok("1") => 1,
+        Ok("0") => 0,
         Ok("alt") => 2,
-        _ => 0,
+        _ => 1,
     })
 }
 
@@ -1355,6 +1368,10 @@ fn absent_mode() -> u8 {
 /// `VICTORY_ABSENT_ONCE=alt`: twenty seconds with, twenty without, in
 /// turn, each change said in the log with the counts of the phase before.
 fn absent_once() -> bool {
+    #[cfg(test)]
+    if let Some(on) = ABSENT_IN_TEST.get() {
+        return on;
+    }
     match absent_mode() {
         0 => false,
         1 => true,
@@ -1386,9 +1403,11 @@ fn absent_keep_ms() -> u64 {
         // block noted uncommitted. Run 279 with 100 ms: 600,000 to 690,000
         // questions in twenty seconds without the notes, and still 357,000
         // to 604,000 with them, because a frame is as long as a note lives.
+        // ("told" is the default since round 12; a number of ms the old
+        // way.)
         Ok("told") => u64::MAX,
-        Ok(v) => v.parse::<u64>().map_or(100, |n| n.clamp(1, 1000)),
-        Err(_) => 100,
+        Ok(v) => v.parse::<u64>().map_or(u64::MAX, |n| n.clamp(1, 1000)),
+        Err(_) => u64::MAX,
     })
 }
 
@@ -2217,6 +2236,9 @@ mod tests {
 
     #[test]
     fn writes_in_partly_committed_view_blocks_are_reported() {
+        // The guards with notes of uncommitted blocks off (the default
+        // before round 12): an ordinary commit no runtime tells of is seen.
+        ABSENT_IN_TEST.set(Some(false));
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
@@ -2834,6 +2856,9 @@ mod tests {
     /// note grows old.
     #[test]
     fn holes_are_known_by_their_bits_only_when_noted_for_good() {
+        // Notes off as the default was before round 12; the told form is
+        // asked for explicitly below.
+        ABSENT_IN_TEST.set(Some(false));
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER,
             MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile2,
